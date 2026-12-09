@@ -190,6 +190,27 @@ CREATE TABLE IF NOT EXISTS daily_outbound (
 COMMENT ON TABLE daily_outbound IS 'Mensagens enviadas com sucesso por dia (teto diário global)';
 
 -- ============================================================
+-- 10. TABELA: student_memory (Memória de longo prazo do aluno)
+-- ============================================================
+-- Fatos curtos e duradouros (gostos, profissão, metas, dificuldades
+-- recorrentes) extraídos pelo GPT quando uma conversa termina. A lista
+-- do aluno é substituída inteira a cada extração (máx. MEMORY_MAX_FACTS).
+-- /esquecer apaga tudo; /reset não mexe aqui.
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS student_memory (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    fact            TEXT NOT NULL CHECK (char_length(fact) BETWEEN 1 AND 150),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+COMMENT ON TABLE student_memory IS 'Fatos de longo prazo sobre o aluno, usados no prompt da conversa';
+
+CREATE INDEX IF NOT EXISTS idx_student_memory_user ON student_memory (user_id);
+
+-- ============================================================
 -- ÍNDICES PARA PERFORMANCE
 -- ============================================================
 
@@ -243,6 +264,10 @@ CREATE TRIGGER trg_conversations_updated
 
 CREATE TRIGGER trg_user_progress_updated
     BEFORE UPDATE ON user_progress
+    FOR EACH ROW EXECUTE FUNCTION fn_update_timestamp();
+
+CREATE OR REPLACE TRIGGER trg_student_memory_updated
+    BEFORE UPDATE ON student_memory
     FOR EACH ROW EXECUTE FUNCTION fn_update_timestamp();
 
 

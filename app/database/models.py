@@ -260,3 +260,29 @@ class DailyOutbound(Base):
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     alert_sent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+# ──────────────────────────────────────────
+# Memória de longo prazo
+# ──────────────────────────────────────────
+
+class StudentMemory(Base):
+    __tablename__ = "student_memory"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    fact: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=datetime.utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("char_length(fact) BETWEEN 1 AND 150", name="ck_student_memory_fact_len"),
+    )

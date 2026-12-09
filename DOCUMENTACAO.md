@@ -46,7 +46,7 @@ Tudo fica salvo em PostgreSQL: alunos, conversas, mensagens, correções e progr
                                                                ▼
                                          ┌──────────────────────────────────────┐
                                          │ PostgreSQL 15 (postgres), banco      │
-                                         │ evolution: só as 9 tabelas do bot     │
+                                         │ evolution: só as 10 tabelas do bot    │
                                          │ (users, messages, corrections…)       │
                                          │                                       │
                                          └──────────────────────────────────────┘
@@ -101,6 +101,7 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 | `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` | Login do pgAdmin |
 | `SERVER_HOST` / `SERVER_PORT` | `0.0.0.0` / `8000` |
 | `SESSION_TIMEOUT_MINUTES` | Opcional, padrão 60. Tempo sem mensagens até a conversa expirar |
+| `MEMORY_MAX_FACTS` | Opcional, padrão 30. Máximo de fatos guardados por aluno na memória de longo prazo (§5.1) |
 | `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_PER_DAY` | Opcionais, padrão 6 / 150. Mensagens processadas por número (janela deslizante de 60 s / 24 h). Ver §10.1 |
 | `LOOP_BURST_COUNT` / `LOOP_BURST_SECONDS` | Opcionais, padrão 5 / 2. N mensagens seguidas com menos de X s entre elas → bloqueio |
 | `LOOP_REPEAT_COUNT` / `LOOP_REPEAT_MINUTES` | Opcionais, padrão 4 / 10. Mesmo texto N vezes seguidas em X min → bloqueio |
@@ -125,6 +126,7 @@ Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o 
  new ──▶ waiting_name ──▶ waiting_level ──▶ waiting_topic ──▶ chatting
                                                                  │
                      /reset, /reiniciar, /novo ──▶ ended + nova conversa (waiting_name)
+                     timeout (aluno já cadastrado) ──▶ ended + nova conversa direto em chatting
 ```
 
 | Estado | O bot faz | Espera do aluno |
@@ -142,7 +144,28 @@ Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o 
 
 **Toda mensagem recebida** é marcada como lida com o indicador "digitando…" (`mark_as_read`, que não é cobrado) enquanto o bot processa.
 
-**Quando uma conversa expira.** A conversa é ativa se `state != 'ended'` e a última atividade foi há menos de `SESSION_TIMEOUT_MINUTES` (60 min). Passado esse tempo, a próxima mensagem cria uma conversa nova e o fluxo **recomeça do início**, inclusive perguntando o nome de novo.
+**Quando uma conversa expira.** A conversa é ativa se `state != 'ended'` e a última atividade foi há menos de `SESSION_TIMEOUT_MINUTES` (60 min). Uma varredura a cada 5 min (`memory_service`) marca como `ended` as que passaram do tempo e extrai a memória delas (§5.1). Na próxima mensagem do aluno nasce uma conversa nova:
+- **Aluno já cadastrado** (nome, nível e tema salvos em `users`): a conversa nova já começa em `chatting`, no último tema (`users.preferred_topic`) e nível, e conta +1 sessão. A mensagem do aluno é tratada como um turno normal (correção + resposta, sem mensagem extra), e a resposta do GPT começa cumprimentando o aluno pelo nome. O sinal é a conversa ainda não ter mensagem do professor.
+- **Cadastro incompleto:** recomeça do início (`new`).
+
+`/reset` continua refazendo o cadastro (e não apaga a memória).
+
+### 5.1 Memória de longo prazo (`app/services/memory_service.py`, tabela `student_memory`)
+
+O bot guarda fatos curtos sobre o aluno e usa nas conversas seguintes (ex.: no dia 1 o aluno conta que gosta de Monster High; no dia 10, num assunto relacionado, o professor puxa isso naturalmente).
+
+- **Quando extrai:** quando uma conversa termina, seja por timeout (varredura ou, se ela ainda não rodou, a criação da conversa nova), por `/reset` ou por qualquer criação de conversa nova. A troca para `ended` é um `UPDATE ... WHERE state <> 'ended' RETURNING`, então cada conversa é extraída uma vez só. A extração roda em background, depois do commit, e não atrasa a resposta. Conversa sem mensagem do aluno (só cadastro) não gera chamada à OpenAI.
+- **Como:** `openai_service.update_student_facts` manda ao `gpt-4o-mini` (JSON mode, temp 0.2) as anotações atuais + a transcrição (até 200 mensagens, 500 caracteres cada) e recebe `{"facts": [...]}` com a lista **atualizada**: só fatos duradouros (gostos, hobbies, profissão, planos, família sem nomes completos, metas com o inglês, dificuldades recorrentes de gramática), em português, curtos, sem duplicados, no máximo `MEMORY_MAX_FACTS`. O prompt proíbe saúde, religião, política, orientação sexual, dados financeiros, documentos, endereços e senhas.
+- **Validação (`clean_facts`):** só strings, espaços normalizados, corte em 150 caracteres, sem duplicados (ignorando maiúsculas), no máximo `MEMORY_MAX_FACTS`, e uma rede de segurança que descarta fatos com e-mail, sequência longa de dígitos (CPF, telefone, conta) ou "senha".
+- **Gravação:** substitui a lista inteira numa transação, com a linha do aluno travada (`SELECT ... FOR UPDATE`). Se a memória mudou enquanto o GPT respondia (ex.: `/esquecer` no meio), o resultado é descartado.
+- **Falhas:** exceção da API, JSON inválido ou lista vazia quando já havia fatos → mantém os fatos antigos e só registra no log.
+- **Uso:** `_build_system_prompt` inclui o nome e o nível do aluno e, se houver fatos, a seção *"What you know about the student (use naturally when relevant, never force it, never list these facts back, never say you have a memory file)"*. A primeira pergunta do tema também já recebe os fatos.
+- **`/esquecer` ou `/forget`:** apaga todos os fatos e confirma em português (1 mensagem). Se o aluno estiver cadastrado, a conversa aberta é encerrada **sem** extração (senão o que ele acabou de dizer voltaria) e uma nova começa no mesmo tema; a próxima resposta cumprimenta pelo nome. No meio do cadastro, o cadastro continua de onde estava.
+
+Para ver a memória de um aluno:
+```bash
+docker exec -it postgres psql -U evo_user -d evolution -c "SELECT u.phone, m.fact FROM student_memory m JOIN users u ON u.id = m.user_id ORDER BY u.phone, m.created_at;"
+```
 
 ### Em `chatting`, quando o aluno manda **texto** → **1 mensagem**
 1. Salva a mensagem e incrementa o progresso.
@@ -176,7 +199,7 @@ Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o 
 
 ### Separação entre corrigir e conversar
 São dois prompts diferentes, de propósito:
-- **Prompt de conversa** (`_build_system_prompt`): adaptado ao nível, responde em inglês com 2 a 4 frases e uma pergunta. **Proibido corrigir gramática** ou mudar para português.
+- **Prompt de conversa** (`_build_system_prompt`): adaptado ao nível, com o perfil do aluno (nome, nível) e a memória de longo prazo (§5.1); responde em inglês com 2 a 4 frases e uma pergunta. **Proibido corrigir gramática** ou mudar para português.
 - **Prompt de correção** (`_build_correction_prompt`): corrige só o necessário, explica de forma curta, dá dicas **em português** e responde **apenas em JSON**.
 
 ---
@@ -209,11 +232,12 @@ English-App/
     │   ├── openai_service.py    # GPT (chat/correção/primeira msg), Whisper, TTS (opus)
     │   ├── whatsapp_service.py  # Cliente da WhatsApp Cloud API (Graph API via httpx)
     │   ├── abuse_guard.py       # Anti-spam: bloqueio, bot em loop, limite por número, teto diário
+    │   ├── memory_service.py    # Memória de longo prazo: extração, /esquecer, varredura de conversas expiradas
     │   └── image_service.py     # Gera a imagem de feedback com Pillow
     ├── models/
     │   └── session.py       # Enum EnglishLevel
     └── utils/
-        └── helpers.py       # generate_id, clean_text, is_valid_level, setup_logging
+        └── helpers.py       # generate_id, clean_text, is_valid_level, limpeza do audio_cache, setup_logging
 ```
 
 Removidos na migração: `setup_webhook.py` (registrava o webhook da Evolution via ngrok), `app/services/session_manager.py` e as classes `Session`/`ChatMessage` (sessões em memória, substituídas pelo banco há tempos).
@@ -229,7 +253,7 @@ Os backups manuais antigos (`*.bak`, `.env.broken-*`, `.env.bak-*`, `.env.pre-do
   2. Percorre `entry[].changes[].value.messages[]`. `statuses` (enviado/entregue/lido) é ignorado.
   3. **Deduplicação** por `wamid`: um dict em memória guarda os ids vistos por 1h. Se a Meta reenviar o evento, ele é descartado.
   4. Cria uma `asyncio.Task` por mensagem (a referência fica num `set` até ela terminar) e responde **200** na hora.
-- `_handle_incoming`: primeiro passa pelo **anti-spam** (`abuse_guard.allow_incoming`, ver §10.1); se for barrado, retorna sem fazer nada (nem confirmação de leitura). Depois marca como lida com "digitando…", trata `/reset`, filtra tipos não suportados e chama a máquina de estados. Se der exceção, registra o traceback e manda "😅 Ops! Algo deu errado".
+- `_handle_incoming`: primeiro passa pelo **anti-spam** (`abuse_guard.allow_incoming`, ver §10.1); se for barrado, retorna sem fazer nada (nem confirmação de leitura). Depois marca como lida com "digitando…", trata `/reset` e `/esquecer`, filtra tipos não suportados e chama a máquina de estados. Se der exceção, registra o traceback e manda "😅 Ops! Algo deu errado".
 - Telefone: o campo `from` (`wa_id`) é usado como está, tanto para salvar quanto para responder.
 - Os textos em português ficam no dicionário `MESSAGES`, e as opções em `LEVEL_BUTTONS` e `TOPICS`.
 
@@ -251,6 +275,7 @@ Os backups manuais antigos (`*.bak`, `.env.broken-*`, `.env.bak-*`, `.env.pre-do
 | `chat_response(session_data)` | gpt-4o-mini | temp 0.8, até 300 tokens. Usa o histórico do banco, que já termina com a mensagem do aluno |
 | `generate_first_message` | gpt-4o-mini | temp 0.8, até 300 tokens |
 | `correct_text` | gpt-4o-mini | temp 0.3, até 500 tokens; se o JSON vier inválido, usa um fallback |
+| `update_student_facts` | gpt-4o-mini | temp 0.2, até 1200 tokens, `response_format=json_object`; devolve a lista de fatos ou `None` (§5.1) |
 | `transcribe_audio` | whisper-1 | converte com `ffmpeg` (`asyncio.create_subprocess_exec`, timeout 30s) para mp3 16kHz mono; se falhar, usa o `.ogg` original |
 | `text_to_speech` | tts-1 | voz `nova`, `response_format="opus"`, salva `.ogg` |
 
@@ -287,6 +312,7 @@ Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferram
 | `correction_tips` | correction_id, tip_text | Dicas |
 | `blocked_numbers` | phone (PK), reason, blocked_at, blocked_until (NULL = permanente), times_blocked | Números ignorados pelo anti-spam. A linha fica como histórico depois de vencer/desbloquear, e `times_blocked` conta os bloqueios (§10.1) |
 | `daily_outbound` | day (PK, data de America/Sao_Paulo), count, alert_sent | Envios bem-sucedidos por dia, para o teto global sobreviver a restart; `alert_sent` garante 1 alerta de teto por dia |
+| `student_memory` | user_id (FK, `ON DELETE CASCADE`), fact (1 a 150 caracteres), created_at, updated_at | Memória de longo prazo do aluno (§5.1). A lista é substituída inteira a cada extração; a ordem segue `created_at` |
 
 **Formato do telefone.** `users.phone` guarda só dígitos, no mesmo formato do `wa_id` da Cloud API (ex.: `554796962810`). Os 4 alunos vindos da Evolution já estavam assim (sem `@s.whatsapp.net`), então **não foi preciso UPDATE**. Atenção: alguns números brasileiros antigos ficam registrados no WhatsApp **sem o 9º dígito** (12 dígitos). O bot usa o `wa_id` como a Meta envia. Se um aluno antigo aparecer como aluno novo, compare o `from` do log com o `phone` salvo.
 
@@ -358,7 +384,7 @@ ssh -L 5050:localhost:5050 root@88.99.186.23
 
 **Se o token expirar** (erros `401` / `code 190` no log do bot): gere um token novo (de preferência um token **permanente** de usuário de sistema no Business Manager), troque `WHATSAPP_TOKEN` no `.env` e rode `docker compose up -d --force-recreate bot`.
 
-**Comandos do aluno no WhatsApp:** `/reset`, `/reiniciar` ou `/novo` recomeçam o cadastro.
+**Comandos do aluno no WhatsApp:** `/reset`, `/reiniciar` ou `/novo` recomeçam o cadastro (a memória fica). `/esquecer` ou `/forget` apagam a memória de longo prazo.
 
 ---
 
@@ -436,7 +462,7 @@ Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OU
 | # | Onde | Problema | Status |
 |---|---|---|---|
 | 1 | `webhook.py` / `openai_service.chat_response` | A mensagem do aluno ia **duplicada** para o GPT (salva no banco antes do histórico e acrescentada de novo) | ✅ **Resolvido**: `chat_response(session_data)` usa só o histórico do banco |
-| 2 | `repository.get_active_conversation` + `_handle_new` | Depois de 60 min sem mensagens, a próxima mensagem **refaz todo o cadastro** (nome, nível, tema), mesmo para um aluno já conhecido | 🔲 Aberto |
+| 2 | `repository.get_active_conversation` + `_handle_new` | Depois de 60 min sem mensagens, a próxima mensagem refazia todo o cadastro, mesmo para um aluno já conhecido | ✅ **Resolvido**: aluno cadastrado volta direto em `chatting`, no último tema, cumprimentado pelo nome (§5) |
 | 3 | `Dockerfile` | O `ffmpeg` não estava instalado na imagem | ✅ **Resolvido** |
 | 4 | `openai_service.transcribe_audio` | `subprocess.run` síncrono travava o event loop | ✅ **Resolvido** (`asyncio.create_subprocess_exec`) |
 | 5 | `server.py` `/health` | Respondia `"connected"` fixo | ✅ **Resolvido** (`SELECT 1` real, 503 se falhar) |
@@ -472,4 +498,4 @@ Backup antes de tudo em `/opt/backups-english-app/2026-12-09/`: `banco.sql` (pg_
 - **Pasta:** saíram `venv/`, `__pycache__/`, `assets/` (e a montagem no compose), os backups `.env.*`/`*.bak`/`*.log` e os arquivos de `audio_cache/` com mais de 7 dias.
 - **Código morto:** `ConversationState`, `EnglishLevel.cefr`, `sanitize_phone`, o `FileHandler("bot.log")`, a busca de fontes em `assets/fonts`, o middleware CORS, `ASSETS_DIR`/`FONTS_DIR`/`bot_language`/`whatsapp_waba_id`/`public_domain` do `config.py` e imports sem uso. Do `requirements.txt` saíram `python-multipart`, `python-dotenv` e `pydantic` (os dois últimos continuam instalados como dependência).
 - **Docker:** volume `evolution_evolution_instances` e imagens `evoapicloud/evolution-api` e `atendai/evolution-*` removidos; `/opt/evolution` foi para o backup.
-- **Banco:** `DROP` nas 37 tabelas da Evolution (PascalCase + `_prisma_migrations`), nos 7 tipos enum dela e nas tabelas vazias `learning_paths`, `lessons` e `user_lessons`. Ficaram as 9 tabelas do bot; o banco caiu de 31 MB para 9 MB.
+- **Banco:** `DROP` nas 37 tabelas da Evolution (PascalCase + `_prisma_migrations`), nos 7 tipos enum dela e nas tabelas vazias `learning_paths`, `lessons` e `user_lessons`. Ficaram as 9 tabelas do bot; o banco caiu de 31 MB para 9 MB. (Depois entrou a 10ª, `student_memory`, ver §5.1.)

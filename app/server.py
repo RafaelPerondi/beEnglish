@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.routes.webhook import router as webhook_router
-from app.services import whatsapp_service
+from app.services import memory_service, whatsapp_service
 from app.database.connection import init_db, close_db, get_db
 from app.utils.helpers import purge_old_cache_files
 
@@ -31,9 +31,13 @@ async def lifespan(app: FastAPI):
     if removed:
         logger.info("🧹 audio_cache: %d arquivo(s) com mais de 1 dia apagado(s)", removed)
 
+    memory_service.start_sweeper()
+    logger.info("🧠 Varredura de conversas expiradas ligada (memória de longo prazo)")
+
     logger.info("📡 Webhook pronto em /webhook/whatsapp (WhatsApp Cloud API)")
     yield
     logger.info("🛑 Encerrando bot...")
+    await memory_service.stop_sweeper()
     await whatsapp_service.close()
     await close_db()
     logger.info("✅ Bot encerrado com sucesso.")

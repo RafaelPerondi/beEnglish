@@ -29,6 +29,7 @@ def _build_system_prompt(session_data: dict) -> str:
     level = session_data.get("level", EnglishLevel.A)
     name = session_data.get("name", "Student")
     topic = session_data.get("topic", "general conversation")
+    facts = session_data.get("facts") or []
 
     level_instructions = {
         EnglishLevel.A: (
@@ -57,10 +58,15 @@ def _build_system_prompt(session_data: dict) -> str:
 
     return f"""You are a professional English teacher having a natural conversation with a student named {name}.
 
+STUDENT PROFILE:
+
+- Name: {name}
+- English level: {level.value} ({level.description})
+
 {level_instructions.get(level, level_instructions[EnglishLevel.A])}
 
 The conversation topic is: "{topic}".
-
+{_memory_section(facts)}{_returning_section(session_data, name, topic)}
 TEACHING BEHAVIOR:
 
 - Be calm, patient, and supportive.
@@ -91,6 +97,28 @@ IMPORTANT:
 - Do NOT switch to Portuguese.
 - Keep the interaction smooth, engaging, and confidence-building.
 """
+
+
+def _memory_section(facts: list[str]) -> str:
+    if not facts:
+        return ""
+    lines = "\n".join(f"- {fact}" for fact in facts)
+    return (
+        "\nWhat you know about the student (use naturally when relevant, never force it, "
+        "never list these facts back, never say you have a memory file). "
+        "The notes are in Portuguese; always talk to the student in English:\n\n"
+        f"{lines}\n"
+    )
+
+
+def _returning_section(session_data: dict, name: str, topic: str) -> str:
+    if not session_data.get("returning"):
+        return ""
+    return (
+        f"\nNEW SESSION: {name} is coming back after a break. Start your reply by warmly "
+        f"greeting {name} by name (one short sentence), then reply to their message and "
+        f'keep the conversation going on "{topic}".\n'
+    )
 
 
 def _build_correction_prompt() -> str:
@@ -248,6 +276,69 @@ async def correct_text(student_text: str) -> dict:
             "tips": ["Keep practicing! You're doing great!"],
             "encouragement": "Great effort! Keep going!",
         }
+
+
+# ─────────────────────────────────────────────
+# Memória de longo prazo
+# ─────────────────────────────────────────────
+
+def _build_memory_prompt(max_facts: int) -> str:
+    return f"""Você mantém as anotações de longo prazo de um professor de inglês sobre um aluno.
+Recebe as anotações atuais e a transcrição de uma conversa que acabou de terminar
+(em inglês, entre o aluno e o professor). Devolva a lista ATUALIZADA de anotações.
+
+O QUE GUARDAR (só fatos duradouros e úteis para puxar assunto em conversas futuras):
+- gostos, hobbies, séries, músicas, esportes, comidas favoritas;
+- profissão, estudos, rotina de trabalho;
+- planos e viagens futuras;
+- família e pets (sem nomes completos: "tem uma filha de 8 anos", "tem um cachorro chamado Thor" é ok, sobrenomes não);
+- metas com o inglês (ex.: entrevista de emprego, intercâmbio);
+- dificuldades RECORRENTES de gramática ou vocabulário (ex.: "confunde did e was no passado").
+
+PROIBIDO GUARDAR (mesmo que o aluno conte): saúde (física ou mental, remédios, doenças),
+religião, política, orientação sexual, dados financeiros (salário, dívidas, contas),
+documentos (CPF, RG, passaporte), endereços, telefones, e-mails, senhas.
+
+REGRAS:
+- Escreva em português do Brasil, frases curtas (até 120 caracteres), um fato por item.
+- Só registre o que o ALUNO disse sobre si mesmo; ignore o que o professor sugeriu ou supôs.
+- Junte duplicados, atualize o que mudou (ex.: mudou de emprego) e remova o que ficou desatualizado.
+- Mantenha as anotações atuais que continuam válidas, mesmo que não apareçam nesta conversa.
+- No máximo {max_facts} itens; passando disso, fique com os mais relevantes para conversar.
+- Se a conversa não trouxe nada novo, devolva as anotações atuais como estão.
+
+Responda SÓ com JSON neste formato: {{"facts": ["fato 1", "fato 2"]}}"""
+
+
+async def update_student_facts(
+    current_facts: list[str], transcript: str, max_facts: int,
+) -> list[str] | None:
+    """
+    Pede ao GPT a lista atualizada de fatos do aluno.
+    Devolve a lista crua (ainda sem validação) ou None se a resposta vier inválida.
+    Exceções da API sobem para quem chamou.
+    """
+    current = "\n".join(f"- {f}" for f in current_facts) or "(nenhuma)"
+    response = await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": _build_memory_prompt(max_facts)},
+            {"role": "user", "content": f"ANOTAÇÕES ATUAIS:\n{current}\n\nCONVERSA:\n{transcript}"},
+        ],
+        temperature=0.2,
+        max_tokens=1200,
+        response_format={"type": "json_object"},
+    )
+    raw = response.choices[0].message.content or ""
+    try:
+        facts = json.loads(raw).get("facts")
+    except (ValueError, AttributeError):
+        logger.error("Memória: JSON inválido do GPT: %s", raw[:300])
+        return None
+    if not isinstance(facts, list):
+        logger.error("Memória: resposta sem lista 'facts': %s", raw[:300])
+        return None
+    return facts
 
 
 # ─────────────────────────────────────────────

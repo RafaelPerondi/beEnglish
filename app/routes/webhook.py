@@ -22,7 +22,7 @@ from config import settings, AUDIO_CACHE_DIR
 from app.models.session import EnglishLevel
 from app.database.connection import get_db
 from app.database.repository import UserRepository
-from app.services import abuse_guard, openai_service, whatsapp_service, image_service
+from app.services import abuse_guard, image_service, memory_service, openai_service, whatsapp_service
 from app.utils.helpers import generate_id, is_valid_level, clean_text, remove_turn_files
 
 logger = logging.getLogger(__name__)
@@ -58,6 +58,7 @@ TOPIC_ROWS = [
 ]
 
 RESET_COMMANDS = ("/reset", "/reiniciar", "/novo")
+FORGET_COMMANDS = ("/esquecer", "/forget")
 SUPPORTED_TYPES = ("text", "audio", "interactive")
 DEDUP_TTL_SECONDS = 3600
 SEPARATOR = "\n\n━━━━━━━━━━━━\n\n"
@@ -101,6 +102,10 @@ MESSAGES = {
     "audio_not_understood": "😅 Não consegui entender o áudio. Tente novamente!",
     "error": "😅 Ops! Algo deu errado. Tente novamente em alguns segundos.",
     "reset": "🔄 Sessão resetada! Vamos começar de novo.\n\nQual é o seu *nome*?",
+    "forgotten": (
+        "🧹 Pronto! Apaguei tudo o que eu tinha guardado sobre você nas nossas conversas.\n\n"
+        "Seu nome, nível e tema continuam salvos. Pode continuar quando quiser! 😊"
+    ),
 }
 
 
@@ -211,8 +216,11 @@ async def _handle_incoming(message: dict, received_at: float) -> None:
     audio_id = message.get("audio", {}).get("id") if msg_type == "audio" else None
 
     try:
-        if text and text.strip().lower() in RESET_COMMANDS:
+        command = text.strip().lower() if text else ""
+        if command in RESET_COMMANDS:
             await _reset(phone)
+        elif command in FORGET_COMMANDS:
+            await _forget(phone)
         else:
             await _process_message(phone, text, reply_id, audio_id)
     except Exception as e:
@@ -230,16 +238,31 @@ def _extract_reply_id(message: dict) -> str | None:
 
 
 async def _reset(phone: str) -> None:
+    """Refaz o cadastro. A conversa encerrada vai para a extração; a memória não é apagada."""
     async with get_db() as db:
         repo = UserRepository(db)
         user = await repo.get_or_create_user(phone)
-        conv = await repo.get_active_conversation(user.id)
-        if conv:
-            await repo.end_conversation(conv.id)
+        await repo.close_open_conversations(user.id)
         await repo.create_conversation(user.id, state="waiting_name")
-    if repo.created_new_user:  # só depois do commit: o usuário existe de fato
-        abuse_guard.notify_new_user(phone)
+    _after_commit(phone, user.id, repo)
     await whatsapp_service.send_text(phone, MESSAGES["reset"])
+
+
+async def _forget(phone: str) -> None:
+    """/esquecer: apaga a memória de longo prazo do aluno e confirma."""
+    async with get_db() as db:
+        repo = UserRepository(db)
+        user = await repo.get_or_create_user(phone)
+    _after_commit(phone, user.id, repo)
+    await memory_service.forget(user.id)
+    await whatsapp_service.send_text(phone, MESSAGES["forgotten"])
+
+
+def _after_commit(phone: str, user_id, repo: UserRepository) -> None:
+    """Efeitos que só valem depois do commit: alerta de número novo e extração de memória."""
+    if repo.created_new_user:  # se deu erro antes, o usuário não foi salvo
+        abuse_guard.notify_new_user(phone)
+    memory_service.schedule_extraction(user_id, repo.ended_conversations)
 
 
 async def _process_message(
@@ -248,7 +271,10 @@ async def _process_message(
     async with get_db() as db:
         repo = UserRepository(db)
         user = await repo.get_or_create_user(phone)
-        conv = await repo.get_or_create_conversation(user.id)
+        conv = await repo.get_or_create_conversation(user)
+        if repo.created_new_conversation and conv.state == "chatting":
+            # Aluno conhecido voltando depois do timeout: sessão nova sem refazer o cadastro
+            await repo.increment_progress(user.id, new_session=True)
 
         match conv.state:
             case "new":
@@ -262,9 +288,7 @@ async def _process_message(
             case "chatting":
                 await _handle_chatting(phone, text, audio_id, user, conv, repo)
 
-    # Número novo: alerta o admin só depois do commit (se deu erro, o usuário não foi salvo)
-    if repo.created_new_user:
-        abuse_guard.notify_new_user(phone)
+    _after_commit(phone, user.id, repo)
 
 
 # ─────────────────────────────────────────────
@@ -332,7 +356,8 @@ async def _handle_waiting_topic(phone, text, reply_id, user, conv, repo: UserRep
     await repo.update_user(user.id, preferred_topic=topic)
     await repo.update_conversation(conv.id, state="chatting", topic=topic)
 
-    session_data = _build_session_data(user.name, conv.english_level, topic, [])
+    facts = await repo.get_facts(user.id)
+    session_data = _build_session_data(user.name, conv.english_level, topic, [], facts)
     first_message = await openai_service.generate_first_message(session_data)
     await repo.add_message(conv.id, "assistant", first_message)
 
@@ -416,7 +441,10 @@ async def _conversation_reply(user, conv, repo: UserRepository) -> str:
     """Gera e salva a resposta do professor. O histórico já inclui a última mensagem do aluno."""
     messages = await repo.get_conversation_messages(conv.id, limit=30)
     history = repo.messages_to_openai_format(messages)
-    session_data = _build_session_data(user.name, conv.english_level, conv.topic, history)
+    facts = await repo.get_facts(user.id)
+    session_data = _build_session_data(user.name, conv.english_level, conv.topic, history, facts)
+    # Conversa retomada (sem pergunta inicial do professor): a resposta cumprimenta pelo nome
+    session_data["returning"] = not any(m["role"] == "assistant" for m in history)
     reply = await openai_service.chat_response(session_data)
     await repo.add_message(conv.id, "assistant", reply)
     return reply
@@ -442,7 +470,7 @@ def _format_text_correction(correction: dict, original: str) -> str:
     return "\n".join(lines)
 
 
-def _build_session_data(name, english_level, topic, chat_history):
+def _build_session_data(name, english_level, topic, chat_history, facts=None):
     try:
         level = EnglishLevel(english_level) if english_level else EnglishLevel.A
     except ValueError:
@@ -452,4 +480,5 @@ def _build_session_data(name, english_level, topic, chat_history):
         "level": level,
         "topic": topic or "general conversation",
         "chat_history": chat_history,
+        "facts": facts or [],
     }

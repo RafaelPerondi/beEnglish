@@ -40,6 +40,7 @@ class Settings(BaseSettings):
 
     # Bot
     session_timeout_minutes: int = 60
+    memory_max_facts: int = 30          # máximo de fatos guardados por aluno (memória de longo prazo)
 
     # Proteção contra spam / abuso (quem abusa é ignorado em silêncio)
     rate_limit_per_minute: int = 6      # mensagens recebidas por número por minuto

@@ -10,7 +10,7 @@ Uso:
     async with get_db() as db:
         repo = UserRepository(db)
         user = await repo.get_or_create_user("5547999990001")
-        conv = await repo.get_or_create_conversation(user.id)
+        conv = await repo.get_or_create_conversation(user)
         await repo.add_message(conv.id, "user", "Hello!")
 """
 
@@ -32,6 +32,7 @@ from app.database.models import (
     CorrectionError,
     CorrectionTip,
     Message,
+    StudentMemory,
     User,
     UserProgress,
 )
@@ -46,6 +47,10 @@ class UserRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.created_new_user = False  # True se get_or_create_user criou o usuário nesta sessão
+        self.created_new_conversation = False  # True se get_or_create_conversation criou uma conversa
+        # Conversas encerradas nesta sessão que ainda precisam da extração de memória.
+        # O webhook agenda a extração depois do commit (memory_service.schedule_extraction).
+        self.ended_conversations: list[uuid.UUID] = []
 
     # ──────────────────────────────────────
     # USERS
@@ -69,6 +74,9 @@ class UserRepository:
             logger.info("Novo usuário criado: %s", phone)
 
         return user
+
+    async def get_user(self, user_id: uuid.UUID) -> User | None:
+        return await self.db.get(User, user_id)
 
     async def update_user(
         self,
@@ -113,23 +121,37 @@ class UserRepository:
         self,
         user_id: uuid.UUID,
         state: str = "new",
+        topic: str | None = None,
+        english_level: str | None = None,
     ) -> Conversation:
         """Cria uma nova conversa para o usuário."""
-        conv = Conversation(user_id=user_id, state=state)
+        conv = Conversation(user_id=user_id, state=state, topic=topic, english_level=english_level)
         self.db.add(conv)
         await self.db.flush()
-        logger.info("Nova conversa criada para user_id=%s", user_id)
+        logger.info("Nova conversa criada para user_id=%s (state=%s)", user_id, state)
         return conv
 
-    async def get_or_create_conversation(self, user_id: uuid.UUID) -> Conversation:
+    async def get_or_create_conversation(self, user: User) -> Conversation:
         """
         Busca conversa ativa ou cria uma nova.
         Ponto de entrada usado pelo webhook a cada mensagem.
+
+        Antes de criar, encerra as conversas abertas que expiraram (e as marca para a
+        extração de memória). Aluno já cadastrado (nome, nível e tema salvos) não refaz
+        o cadastro: a conversa nova já nasce em "chatting", no último tema.
         """
-        conv = await self.get_active_conversation(user_id)
-        if conv is None:
-            conv = await self.create_conversation(user_id)
-        return conv
+        conv = await self.get_active_conversation(user.id)
+        if conv is not None:
+            return conv
+
+        await self.close_open_conversations(user.id)
+        self.created_new_conversation = True
+        if user.name and user.english_level and user.preferred_topic:
+            return await self.create_conversation(
+                user.id, state="chatting",
+                topic=user.preferred_topic, english_level=user.english_level,
+            )
+        return await self.create_conversation(user.id)
 
     async def update_conversation(
         self,
@@ -146,13 +168,44 @@ class UserRepository:
             .values(**kwargs, updated_at=datetime.now(timezone.utc))
         )
 
-    async def end_conversation(self, conv_id: uuid.UUID) -> None:
-        """Marca a conversa como encerrada."""
-        await self.update_conversation(
-            conv_id,
-            state="ended",
-            ended_at=datetime.now(timezone.utc),
+    async def close_open_conversations(
+        self, user_id: uuid.UUID, extract_memory: bool = True,
+    ) -> list[uuid.UUID]:
+        """
+        Encerra (state='ended') todas as conversas ainda abertas do aluno, ativas ou
+        expiradas. A troca de estado é atômica: só quem encerra de fato recebe o id,
+        então cada conversa é extraída uma única vez. Com extract_memory=True os ids
+        vão para self.ended_conversations.
+        """
+        result = await self.db.execute(
+            update(Conversation)
+            .where(Conversation.user_id == user_id, Conversation.state != "ended")
+            .values(state="ended", ended_at=datetime.now(timezone.utc))
+            .returning(Conversation.id)
+            .execution_options(synchronize_session=False)
         )
+        ids = list(result.scalars().all())
+        if extract_memory:
+            self.ended_conversations.extend(ids)
+        return ids
+
+    async def close_expired_conversations(self) -> dict[uuid.UUID, list[uuid.UUID]]:
+        """
+        Encerra todas as conversas abertas que passaram do timeout (varredura periódica).
+        Devolve {user_id: [conv_id, ...]} para a extração de memória.
+        """
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=settings.session_timeout_minutes)
+        result = await self.db.execute(
+            update(Conversation)
+            .where(Conversation.state != "ended", Conversation.updated_at <= cutoff)
+            .values(state="ended", ended_at=datetime.now(timezone.utc))
+            .returning(Conversation.id, Conversation.user_id)
+            .execution_options(synchronize_session=False)
+        )
+        by_user: dict[uuid.UUID, list[uuid.UUID]] = {}
+        for conv_id, user_id in result.all():
+            by_user.setdefault(user_id, []).append(conv_id)
+        return by_user
 
     # ──────────────────────────────────────
     # MESSAGES
@@ -256,6 +309,54 @@ class UserRepository:
 
         await self.db.flush()
         return correction
+
+    # ──────────────────────────────────────
+    # MEMÓRIA DE LONGO PRAZO
+    # ──────────────────────────────────────
+
+    async def lock_user(self, user_id: uuid.UUID) -> None:
+        """SELECT ... FOR UPDATE na linha do aluno: serializa escrita da memória até o commit."""
+        await self.db.execute(select(User.id).where(User.id == user_id).with_for_update())
+
+    async def get_facts(self, user_id: uuid.UUID) -> list[str]:
+        """Fatos do aluno, do mais antigo para o mais novo."""
+        result = await self.db.execute(
+            select(StudentMemory.fact)
+            .where(StudentMemory.user_id == user_id)
+            .order_by(StudentMemory.created_at, StudentMemory.id)
+        )
+        return list(result.scalars().all())
+
+    async def replace_facts(self, user_id: uuid.UUID, facts: list[str]) -> None:
+        """Troca a lista inteira de fatos do aluno (na transação da sessão)."""
+        await self.db.execute(delete(StudentMemory).where(StudentMemory.user_id == user_id))
+        now = datetime.now(timezone.utc)
+        # created_at crescente preserva a ordem da lista na leitura
+        for i, fact in enumerate(facts):
+            self.db.add(StudentMemory(
+                user_id=user_id, fact=fact,
+                created_at=now + timedelta(microseconds=i), updated_at=now,
+            ))
+        await self.db.flush()
+
+    async def clear_facts(self, user_id: uuid.UUID) -> int:
+        """Apaga todos os fatos do aluno. Devolve quantos apagou."""
+        result = await self.db.execute(delete(StudentMemory).where(StudentMemory.user_id == user_id))
+        return result.rowcount
+
+    async def get_messages_for_memory(
+        self, conversation_ids: list[uuid.UUID], limit: int = 200,
+    ) -> list[Message]:
+        """Últimas `limit` mensagens das conversas dadas, em ordem cronológica."""
+        result = await self.db.execute(
+            select(Message)
+            .where(Message.conversation_id.in_(conversation_ids))
+            .order_by(Message.created_at.desc())
+            .limit(limit)
+        )
+        messages = list(result.scalars().all())
+        messages.reverse()
+        return messages
 
     # ──────────────────────────────────────
     # PROGRESS

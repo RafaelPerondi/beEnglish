@@ -21,7 +21,7 @@ English-App/
 └── app/
     ├── server.py                # App FastAPI, /health
     ├── routes/webhook.py        # Webhook da Meta + máquina de estados do bot
-    ├── services/                # whatsapp, openai, image, abuse_guard
+    ├── services/                # whatsapp, openai, image, abuse_guard, memory
     ├── database/                # conexão, modelos, repositório
     ├── models/session.py        # Níveis de inglês
     └── utils/helpers.py
@@ -47,3 +47,5 @@ new → waiting_name → waiting_level (botões A/B/C) → waiting_topic (lista)
 ```
 
 Em `chatting`, um turno de texto gera 1 mensagem (correção + resposta) e um turno de áudio gera 3 (imagem de feedback, mensagem de voz e texto).
+
+Aluno já cadastrado que volta depois do timeout não refaz o cadastro: continua no último tema e é cumprimentado pelo nome. O bot também guarda uma **memória de longo prazo** (fatos curtos sobre o aluno, extraídos pelo GPT quando a conversa termina) e usa nas conversas seguintes. Comandos do aluno: `/reset` refaz o cadastro, `/esquecer` apaga a memória.
