@@ -107,7 +107,7 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 | `LOOP_REPEAT_COUNT` / `LOOP_REPEAT_MINUTES` | Opcionais, padrão 4 / 10. Mesmo texto N vezes seguidas em X min → bloqueio |
 | `BLOCK_HOURS` | Opcional, padrão 24. Duração de cada bloqueio temporário |
 | `LOOP_PERMANENT_AFTER` | Opcional, padrão 3. A partir do N-ésimo bloqueio do mesmo número, o bloqueio é permanente |
-| `MAX_OUTBOUND_PER_DAY` | Opcional, padrão 800. Teto global de envios bem-sucedidos por dia (America/Sao_Paulo) |
+| `MAX_OUTBOUND_PER_MONTH` | Opcional, padrão 1000. Teto global de envios bem-sucedidos por mês (America/Sao_Paulo). Atingido, o bot para de responder **todos** até o dia 1 do mês seguinte |
 | `ADMIN_PHONE` | Opcional. wa_id do admin (só dígitos, com DDI, como a Meta envia; hoje `554796962810`). Recebe alertas de número novo, de bloqueio e de teto. Vazio = sem alertas |
 
 Removidas: `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE` e `NGROK_URL`.
@@ -232,7 +232,7 @@ English-App/
     ├── services/
     │   ├── openai_service.py    # GPT (chat/correção/primeira msg), Whisper, TTS (opus)
     │   ├── whatsapp_service.py  # Cliente da WhatsApp Cloud API (Graph API via httpx)
-    │   ├── abuse_guard.py       # Anti-spam: bloqueio, bot em loop, limite por número, teto diário
+    │   ├── abuse_guard.py       # Anti-spam: bloqueio, bot em loop, limite por número, teto mensal
     │   ├── memory_service.py    # Memória de longo prazo: extração, /esquecer, varredura de conversas expiradas
     │   └── image_service.py     # Gera a imagem de feedback com Pillow
     ├── models/
@@ -258,7 +258,7 @@ Os backups manuais antigos (`*.bak`, `.env.broken-*`, `.env.bak-*`, `.env.pre-do
 - Telefone: o campo `from` (`wa_id`) é usado como está, tanto para salvar quanto para responder.
 - Os textos em português ficam no dicionário `MESSAGES`, e as opções em `LEVEL_BUTTONS` e `TOPICS`.
 
-**`app/services/whatsapp_service.py`**: um `httpx.AsyncClient` reutilizado (timeout 30s). Todas as funções devolvem `True`/`False`, **nunca lançam exceção** e registram no log o corpo de erro da Meta. Todo envio cobrável (texto, botões, lista, imagem, áudio) reserva uma vaga no teto diário antes de chamar a Meta; se o teto foi atingido, devolve `False` sem enviar. `mark_as_read` não conta.
+**`app/services/whatsapp_service.py`**: um `httpx.AsyncClient` reutilizado (timeout 30s). Todas as funções devolvem `True`/`False`, **nunca lançam exceção** e registram no log o corpo de erro da Meta. Todo envio cobrável (texto, botões, lista, imagem, áudio) reserva uma vaga no teto mensal antes de chamar a Meta; se o teto foi atingido, devolve `False` sem enviar. `mark_as_read` não conta.
 
 | Função | Endpoint | Limites aplicados (corta com "…") |
 |---|---|---|
@@ -312,7 +312,7 @@ Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferram
 | `correction_errors` | correction_id, wrong_text, right_text, rule | Erros individuais |
 | `correction_tips` | correction_id, tip_text | Dicas |
 | `blocked_numbers` | phone (PK), reason, blocked_at, blocked_until (NULL = permanente), times_blocked | Números ignorados pelo anti-spam. A linha fica como histórico depois de vencer/desbloquear, e `times_blocked` conta os bloqueios (§10.1) |
-| `daily_outbound` | day (PK, data de America/Sao_Paulo), count, alert_sent | Envios bem-sucedidos por dia, para o teto global sobreviver a restart; `alert_sent` garante 1 alerta de teto por dia |
+| `daily_outbound` | day (PK, data de America/Sao_Paulo), count, alert_sent | Envios bem-sucedidos por dia; o teto mensal é a soma das linhas do mês, e sobrevive a restart. `alert_sent` na linha do dia 1 garante 1 alerta de teto por mês |
 | `student_memory` | user_id (FK, `ON DELETE CASCADE`), fact (1 a 150 caracteres), created_at, updated_at | Memória de longo prazo do aluno (§5.1). A lista é substituída inteira a cada extração; a ordem segue `created_at` |
 
 **Formato do telefone.** `users.phone` guarda só dígitos, no mesmo formato do `wa_id` da Cloud API (ex.: `554796962810`). Os 4 alunos vindos da Evolution já estavam assim (sem `@s.whatsapp.net`), então **não foi preciso UPDATE**. Atenção: alguns números brasileiros antigos ficam registrados no WhatsApp **sem o 9º dígito** (12 dígitos). O bot usa o `wa_id` como a Meta envia. Se um aluno antigo aparecer como aluno novo, compare o `from` do log com o `phone` salvo.
@@ -400,7 +400,7 @@ ssh -L 5050:localhost:5050 root@88.99.186.23
 - ✅ Evolution API desligada: não existe mais sessão de WhatsApp não oficial nem manager na porta 8080.
 - ✅ Ajustes anteriores (09/12/2026): senhas e chaves trocadas, chave da OpenAI revogada depois de vazar no commit `83499e2`, remote do GitHub com token removido.
 
-- ✅ **Anti-spam** (09/12/2026): bloqueio de bots em loop, limite por número e teto diário global de envios. Detalhes em §10.1.
+- ✅ **Anti-spam** (09/12/2026): bloqueio de bots em loop, limite por número e teto global de envios (hoje mensal, 1.000/mês). Detalhes em §10.1.
 
 **Pendências:**
 - 🔲 Gerar **outra** chave da OpenAI, porque a atual foi colada em um chat.
@@ -420,13 +420,13 @@ Verificações, nesta ordem, logo depois da deduplicação por `wamid` (início 
 | 1 | **Número bloqueado** | linha vigente em `blocked_numbers` | ignora | DEBUG |
 | 2 | **Bot em loop** | 5 mensagens seguidas com < 2 s entre elas, **ou** o mesmo texto 4× seguidas em 10 min | bloqueia por 24 h; do 3º bloqueio do mesmo número em diante (`LOOP_PERMANENT_AFTER`), **permanente** | WARNING com número e motivo + alerta ao admin |
 | 3 | **Limite por número** | 6/minuto e 150/dia (janela deslizante; só mensagens processadas contam) | ignora | WARNING uma vez por janela, não a cada mensagem |
-| 4 | **Teto diário global** | 800 envios bem-sucedidos/dia | o bot não responde nem chama a OpenAI até a meia-noite de America/Sao_Paulo. O teto também é checado a cada envio, então um turno em andamento para no meio | ERROR `TETO DIÁRIO ATINGIDO` uma única vez por dia (por processo) + alerta ao admin (1 por dia, mesmo com restart) |
+| 4 | **Teto mensal global** | 1.000 envios bem-sucedidos/mês | o bot não responde ninguém nem chama a OpenAI até o dia 1 do mês seguinte (America/Sao_Paulo). O teto também é checado a cada envio, então um turno em andamento para no meio | ERROR `TETO MENSAL ATINGIDO` uma única vez por mês (por processo) + alerta ao admin (1 por mês, mesmo com restart) |
 
 Detalhes:
 - Contadores por número e o cache de bloqueio ficam **em memória** (um restart zera os contadores por número, o que é aceitável). Bloqueios e o contador global ficam no banco.
 - O bot reconsulta `blocked_numbers` a cada 60 s para números em cache, então um desbloqueio manual vale em até 1 minuto, sem restart.
 - O contador global conta texto, botões, lista, imagem e áudio aceitos pela Meta. `mark_as_read` não conta. Um envio que falha devolve a vaga. Turno de texto = 1 envio, turno de áudio = 3 (ver §5).
-- **Alertas ao admin** (`ADMIN_PHONE`): 1 texto por bloqueio (com motivo, validade e o comando para desbloquear), 1 por dia quando o teto é atingido e 1 por **número novo**: quando um telefone que ainda não existe em `users` manda a primeira mensagem (e ela passa pelo anti-spam), o admin recebe `📱 O número +<telefone> mandou mensagem para você.` — sem limite nem filtro, exceto quando o número novo é o próprio `ADMIN_PHONE`. O alerta sai depois do commit, então só avisa de usuários realmente salvos (se o processamento falhar, a próxima mensagem do número avisa de novo). Esses envios usam `send_text(..., billable=False)`: não contam para o teto e não são barrados por ele. A Meta só entrega texto livre se o admin mandou mensagem para o bot nas últimas 24 h; fora disso ela recusa (erro 131047) e o bot só registra um WARNING `Alerta ao admin ... não enviado`. Para garantir os alertas, mande qualquer mensagem ao bot uma vez por dia (ou crie um template aprovado no futuro).
+- **Alertas ao admin** (`ADMIN_PHONE`): 1 texto por bloqueio (com motivo, validade e o comando para desbloquear), 1 por mês quando o teto é atingido e 1 por **número novo**: quando um telefone que ainda não existe em `users` manda a primeira mensagem (e ela passa pelo anti-spam), o admin recebe `📱 O número +<telefone> mandou mensagem para você.` — sem limite nem filtro, exceto quando o número novo é o próprio `ADMIN_PHONE`. O alerta sai depois do commit, então só avisa de usuários realmente salvos (se o processamento falhar, a próxima mensagem do número avisa de novo). Esses envios usam `send_text(..., billable=False)`: não contam para o teto e não são barrados por ele. A Meta só entrega texto livre se o admin mandou mensagem para o bot nas últimas 24 h; fora disso ela recusa (erro 131047) e o bot só registra um WARNING `Alerta ao admin ... não enviado`. Para garantir os alertas, mande qualquer mensagem ao bot uma vez por dia (ou crie um template aprovado no futuro).
 - Meta e OpenAI só são chamadas depois que a mensagem passa pelas 4 verificações. Mensagens ignoradas não geram nem o log `Mensagem recebida`.
 
 **Ver bloqueados**
@@ -436,7 +436,7 @@ docker compose exec bot python scripts/unblock.py --list
 docker exec -it postgres psql -U evo_user -d evolution -c \
   "SELECT phone, reason, blocked_at, blocked_until FROM blocked_numbers ORDER BY blocked_at DESC;"
 # bloqueios e tetos nos logs:
-docker compose logs bot | grep -E "BLOQUEADO|mensagens/minuto|mensagens/dia|TETO DIÁRIO"
+docker compose logs bot | grep -E "BLOQUEADO|mensagens/minuto|mensagens/dia|TETO MENSAL"
 ```
 
 **Desbloquear**
@@ -446,13 +446,16 @@ docker compose exec bot python scripts/unblock.py 5547999990001 --forget  # apag
 ```
 O telefone é o `wa_id`, como aparece no log (só dígitos).
 
-**Ver o contador de envios do dia**
+**Ver o contador de envios**
 ```bash
+# por dia:
 docker exec -it postgres psql -U evo_user -d evolution -c "SELECT * FROM daily_outbound ORDER BY day DESC LIMIT 7;"
+# total do mês (o que vale para o teto):
+docker exec -it postgres psql -U evo_user -d evolution -c "SELECT date_trunc('month', day)::date AS mes, sum(count) FROM daily_outbound GROUP BY 1 ORDER BY 1 DESC;"
 ```
-Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OUTBOUND_PER_DAY` no `.env` e recrie o container (o contador do dia é mantido).
+Para liberar o bot depois de atingir o teto antes do dia 1: aumente `MAX_OUTBOUND_PER_MONTH` no `.env` e recrie o container (o contador do mês é mantido).
 
-**Mudar os limites:** edite as variáveis de §4 no `.env` (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `LOOP_*`, `BLOCK_HOURS`, `MAX_OUTBOUND_PER_DAY`, `ADMIN_PHONE`) e rode `docker compose up -d --force-recreate bot` (`restart` não relê o `.env`). Recriar o container zera os contadores por número em memória, mas não os bloqueios nem o contador do dia.
+**Mudar os limites:** edite as variáveis de §4 no `.env` (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `LOOP_*`, `BLOCK_HOURS`, `MAX_OUTBOUND_PER_MONTH`, `ADMIN_PHONE`) e rode `docker compose up -d --force-recreate bot` (`restart` não relê o `.env`). Recriar o container zera os contadores por número em memória, mas não os bloqueios nem o contador do mês.
 
 **Como foi testado (09/12/2026):** app em processo contra um banco temporário (`english_test`, apagado depois), com POSTs assinados com o `WHATSAPP_APP_SECRET`, número fictício `0000000000xx` e Meta/OpenAI substituídas por mocks (nenhuma mensagem real enviada). Resultados: 10 mensagens em 23 s → da 7ª em diante, nenhuma chamada à Meta nem à OpenAI; 5 mensagens com 0,3 s de intervalo → bloqueio de 24 h; mesmo texto 4× → bloqueio; desbloqueio via script + nova rajada → bloqueio permanente; com `MAX_OUTBOUND_PER_DAY=2` (só por variável de ambiente do teste) o 3º envio foi barrado, o ERROR apareceu uma vez e o teto continuou valendo depois de simular um restart. Ajustes do mesmo dia: 3 bloqueios seguidos do mesmo número → 24 h, 24 h, permanente, com 1 alerta ao admin (fictício) por bloqueio; alerta de teto enviado 1 vez mesmo após restart, sem contar para o teto; alerta recusado pela Meta (131047 simulado) só gerou WARNING. Alerta de número novo: 1ª mensagem de um número novo → 1 alerta; 2ª e 3ª → nenhum; 1ª mensagem do próprio admin → nenhum; alertas fora do contador de envios.
 

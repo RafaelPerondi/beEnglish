@@ -4,7 +4,7 @@ Cliente da WhatsApp Cloud API oficial da Meta (Graph API), via httpx.
 Todas as funções de envio devolvem True/False e nunca lançam exceção.
 Em caso de erro, o corpo da resposta da Meta é registrado no log.
 
-Todo envio cobrável (texto, botões, lista, imagem, áudio) passa pelo teto diário
+Todo envio cobrável (texto, botões, lista, imagem, áudio) passa pelo teto mensal
 global do abuse_guard: se o teto foi atingido, o envio é barrado antes da
 chamada à Meta. mark_as_read e os alertas ao admin (send_text(..., billable=False))
 não contam.
@@ -60,7 +60,7 @@ def _cut(text: str, limit: int) -> str:
 async def _post_message(payload: dict, what: str, billable: bool = True) -> bool:
     """POST em /{phone_number_id}/messages. Devolve True se a Meta aceitou."""
     if billable and not await abuse_guard.reserve_outbound():
-        logger.warning("Envio de %s para %s barrado: teto diário atingido", what, payload.get("to", "-"))
+        logger.warning("Envio de %s para %s barrado: teto mensal atingido", what, payload.get("to", "-"))
         return False
 
     url = _graph_url(f"{settings.whatsapp_phone_number_id}/messages")
@@ -87,9 +87,9 @@ async def _post_message(payload: dict, what: str, billable: bool = True) -> bool
 
 
 async def _cap_blocks_media(to: str, what: str) -> bool:
-    """Evita subir mídia à toa quando o teto diário já foi atingido."""
+    """Evita subir mídia à toa quando o teto mensal já foi atingido."""
     if await abuse_guard.outbound_cap_reached():
-        logger.warning("Envio de %s para %s barrado: teto diário atingido", what, to)
+        logger.warning("Envio de %s para %s barrado: teto mensal atingido", what, to)
         return True
     return False
 
@@ -115,7 +115,7 @@ async def _upload_media(path: Path, mime_type: str) -> str | None:
 # ─────────────────────────────────────────────
 
 async def send_text(to: str, text: str, billable: bool = True) -> bool:
-    """billable=False só para alertas ao admin: não conta nem é barrado pelo teto diário."""
+    """billable=False só para alertas ao admin: não conta nem é barrado pelo teto mensal."""
     return await _post_message(
         {"to": to, "type": "text", "text": {"body": _cut(text, MAX_TEXT)}},
         "texto" if billable else "alerta ao admin",

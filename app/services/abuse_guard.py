@@ -9,7 +9,7 @@ Ordem das verificações em allow_incoming() (logo após a deduplicação):
   2. detector de bot em loop → bloqueia por BLOCK_HOURS; a partir do
      LOOP_PERMANENT_AFTER-ésimo bloqueio do mesmo número, permanente
   3. limite por número (RATE_LIMIT_PER_MINUTE / RATE_LIMIT_PER_DAY, janela deslizante)
-  4. teto diário global de envios (MAX_OUTBOUND_PER_DAY, dia de America/Sao_Paulo)
+  4. teto mensal global de envios (MAX_OUTBOUND_PER_MONTH, mês de America/Sao_Paulo)
 
 O teto global também é aplicado em cada envio (reserve/commit/release_outbound,
 chamados pelo whatsapp_service), então um turno já em andamento para no meio.
@@ -18,7 +18,7 @@ Estado em memória (contadores e cache de bloqueio) é proposital: é barato e
 um restart só "perdoa" os contadores por número; bloqueios e o contador
 global de envios ficam no banco.
 
-Alertas ao admin (ADMIN_PHONE, opcional): 1 texto por bloqueio, 1 por dia quando
+Alertas ao admin (ADMIN_PHONE, opcional): 1 texto por bloqueio, 1 por mês quando
 o teto é atingido e 1 por número novo (primeira mensagem, notify_new_user). Não contam para o teto nem são barrados por ele; se a Meta
 recusar (janela de 24h do admin fechada), só fica no log.
 """
@@ -236,67 +236,73 @@ def _check_rate(phone: str, track: _Track, now: float) -> bool:
 
 
 # ─────────────────────────────────────────────
-# 4. Teto diário global de envios
+# 4. Teto mensal global de envios
 # ─────────────────────────────────────────────
+# O banco guarda 1 linha por dia (daily_outbound); o teto vale para a soma do mês.
+# O alerta do mês é marcado na linha do dia 1 (claim_cap_alert).
 
-_out_day: date | None = None
-_out_count = 0               # enviados com sucesso + envios em andamento (reservados)
+_out_month: date | None = None   # dia 1 do mês corrente (America/Sao_Paulo)
+_out_count = 0               # enviados com sucesso no mês + envios em andamento (reservados)
 _out_cap_logged: date | None = None
 _out_lock = asyncio.Lock()
 
 
-async def _sync_outbound_day() -> None:
-    """Na virada do dia (America/Sao_Paulo) ou no primeiro uso, carrega o contador do banco."""
-    global _out_day, _out_count
-    day = today_sp()
-    if _out_day == day:
+def month_start_sp() -> date:
+    return today_sp().replace(day=1)
+
+
+async def _sync_outbound_month() -> None:
+    """Na virada do mês (America/Sao_Paulo) ou no primeiro uso, carrega o total do mês do banco."""
+    global _out_month, _out_count
+    month = month_start_sp()
+    if _out_month == month:
         return
     async with _out_lock:
-        if _out_day == day:
+        if _out_month == month:
             return
         try:
             async with get_db() as db:
-                count = await UserRepository(db).get_outbound_count(day)
+                count = await UserRepository(db).get_outbound_month_count(month)
         except Exception as e:
             logger.error("Não consegui ler daily_outbound (contando do zero em memória): %s", e)
             count = 0
-        _out_day, _out_count = day, count
-        logger.info("Contador de envios de %s: %d/%d", day, count, settings.max_outbound_per_day)
+        _out_month, _out_count = month, count
+        logger.info("Contador de envios de %s: %d/%d", month.strftime("%m/%Y"), count, settings.max_outbound_per_month)
 
 
 def _log_cap_once() -> None:
     global _out_cap_logged
-    if _out_cap_logged != _out_day:
-        _out_cap_logged = _out_day
+    if _out_cap_logged != _out_month:
+        _out_cap_logged = _out_month
         logger.error(
-            "🛑 TETO DIÁRIO ATINGIDO: %d/%d envios em %s. O bot não responde nem chama a "
-            "OpenAI até a meia-noite (America/Sao_Paulo).",
-            _out_count, settings.max_outbound_per_day, _out_day,
+            "🛑 TETO MENSAL ATINGIDO: %d/%d envios em %s. O bot não responde ninguém nem chama a "
+            "OpenAI até o dia 1 do próximo mês (America/Sao_Paulo).",
+            _out_count, settings.max_outbound_per_month, _out_month.strftime("%m/%Y"),
         )
-        _spawn(_cap_alert(_out_day))
+        _spawn(_cap_alert(_out_month))
 
 
-async def _cap_alert(day: date) -> None:
-    """1 alerta por dia, mesmo com restart: daily_outbound.alert_sent é marcado de forma atômica."""
+async def _cap_alert(month: date) -> None:
+    """1 alerta por mês, mesmo com restart: alert_sent da linha do dia 1 é marcado de forma atômica."""
     if not _admin_phone():
         return
     try:
         async with get_db() as db:
-            first = await UserRepository(db).claim_cap_alert(day)
+            first = await UserRepository(db).claim_cap_alert(month)
     except Exception as e:
         logger.error("Não consegui marcar o alerta do teto no banco (enviando assim mesmo): %s", e)
         first = True
     if first:
         await _alert_admin(
-            f"🛑 *Teto diário atingido:* {settings.max_outbound_per_day} envios em "
-            f"{day.strftime('%d/%m/%Y')}. O bot fica em silêncio até a meia-noite.\n"
-            f"Para liberar antes: aumente MAX_OUTBOUND_PER_DAY no .env e recrie o container."
+            f"🛑 *Teto mensal atingido:* {settings.max_outbound_per_month} envios em "
+            f"{month.strftime('%m/%Y')}. O bot fica em silêncio para todos até o dia 1 do próximo mês.\n"
+            f"Para liberar antes: aumente MAX_OUTBOUND_PER_MONTH no .env e recrie o container."
         )
 
 
 async def outbound_cap_reached() -> bool:
-    await _sync_outbound_day()
-    if _out_count >= settings.max_outbound_per_day:
+    await _sync_outbound_month()
+    if _out_count >= settings.max_outbound_per_month:
         _log_cap_once()
         return True
     return False
@@ -318,14 +324,13 @@ def release_outbound() -> None:
 
 
 async def commit_outbound() -> None:
-    """Envio aceito pela Meta: grava no banco (a vaga já foi contada em memória)."""
-    day = _out_day or today_sp()
+    """Envio aceito pela Meta: grava no banco, na linha do dia (a vaga já foi contada em memória)."""
     try:
         async with get_db() as db:
-            await UserRepository(db).increment_outbound(day)
+            await UserRepository(db).increment_outbound(today_sp())
     except Exception as e:
         logger.error("Falha ao gravar daily_outbound (contador segue em memória): %s", e)
-    if _out_count >= settings.max_outbound_per_day:
+    if _out_count >= settings.max_outbound_per_month:
         _log_cap_once()
 
 
@@ -355,7 +360,7 @@ async def allow_incoming(phone: str, text: str | None, received_at: float) -> bo
         return False
 
     if await outbound_cap_reached():
-        logger.debug("Ignorado (teto diário de envios): %s", phone)
+        logger.debug("Ignorado (teto mensal de envios): %s", phone)
         return False
 
     return True

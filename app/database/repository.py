@@ -452,9 +452,13 @@ class UserRepository:
             )
         return result.rowcount > 0
 
-    async def get_outbound_count(self, day: date) -> int:
-        row = await self.db.get(DailyOutbound, day)
-        return row.count if row else 0
+    async def get_outbound_month_count(self, month_start: date) -> int:
+        """Soma dos envios do mês que começa em month_start (dia 1)."""
+        next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        stmt = select(func.coalesce(func.sum(DailyOutbound.count), 0)).where(
+            DailyOutbound.day >= month_start, DailyOutbound.day < next_month
+        )
+        return int((await self.db.execute(stmt)).scalar_one())
 
     async def increment_outbound(self, day: date) -> int:
         """Soma 1 ao contador de envios do dia (upsert atômico) e devolve o novo total."""
@@ -470,7 +474,7 @@ class UserRepository:
         return (await self.db.execute(stmt)).scalar_one()
 
     async def claim_cap_alert(self, day: date) -> bool:
-        """Marca que o alerta do teto do dia foi enviado. True só na primeira vez (atômico)."""
+        """Marca o alerta do teto na linha de `day` (o dia 1 do mês). True só na primeira vez (atômico)."""
         stmt = (
             pg_insert(DailyOutbound)
             .values(day=day, count=0, alert_sent=True)

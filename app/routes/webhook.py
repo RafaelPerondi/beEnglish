@@ -197,7 +197,7 @@ async def _handle_incoming(message: dict, received_at: float) -> None:
     if msg_type == "reaction" or not phone:
         return
 
-    # Anti-spam: bloqueado, bot em loop, limite por número ou teto diário → silêncio total
+    # Anti-spam: bloqueado, bot em loop, limite por número ou teto mensal → silêncio total
     loop_text = message.get("text", {}).get("body") if msg_type == "text" else None
     if not await abuse_guard.allow_incoming(phone, loop_text, received_at):
         return

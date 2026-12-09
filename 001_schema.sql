@@ -178,7 +178,8 @@ COMMENT ON TABLE blocked_numbers IS 'Números ignorados por abuso (blocked_until
 -- ============================================================
 -- 9. TABELA: daily_outbound (Envios bem-sucedidos por dia)
 -- ============================================================
--- Teto global MAX_OUTBOUND_PER_DAY. O dia é o de America/Sao_Paulo.
+-- Teto global MAX_OUTBOUND_PER_MONTH: soma das linhas do mês (America/Sao_Paulo).
+-- alert_sent fica na linha do dia 1 (alerta do teto do mês já enviado).
 -- ============================================================
 
 CREATE TABLE IF NOT EXISTS daily_outbound (
@@ -187,7 +188,7 @@ CREATE TABLE IF NOT EXISTS daily_outbound (
     alert_sent      BOOLEAN NOT NULL DEFAULT FALSE   -- alerta do teto já enviado ao admin
 );
 
-COMMENT ON TABLE daily_outbound IS 'Mensagens enviadas com sucesso por dia (teto diário global)';
+COMMENT ON TABLE daily_outbound IS 'Mensagens enviadas com sucesso por dia (teto mensal global = soma do mês)';
 
 -- ============================================================
 -- 10. TABELA: student_memory (Memória de longo prazo do aluno)

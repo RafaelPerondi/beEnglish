@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     loop_repeat_minutes: int = 10       # ...dentro de X min → bloqueio
     block_hours: int = 24               # duração de cada bloqueio temporário
     loop_permanent_after: int = 3       # a partir do N-ésimo bloqueio do mesmo número: permanente
-    max_outbound_per_day: int = 800     # teto global de envios por dia (America/Sao_Paulo)
+    max_outbound_per_month: int = 1000  # teto global de envios por mês (America/Sao_Paulo); atingiu = bot para para todos
     admin_phone: str = ""               # wa_id do admin (com DDI); recebe alertas de bloqueio/teto
 
 
