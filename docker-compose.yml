@@ -1,5 +1,5 @@
-# English-App — Full stack orchestration
-# Reutiliza volumes e network existentes: zero migração de dados.
+# English-App — bot + Postgres + pgAdmin + Caddy (HTTPS público só para o webhook)
+# Reutiliza o volume do banco e a network existentes: zero migração de dados.
 
 services:
 
@@ -12,20 +12,16 @@ services:
     env_file:
       - .env
     environment:
-      # Override pra comunicação interna via hostname dos containers
-      # (em vez de 172.17.0.1 ou localhost)
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 8000
     ports:
-      - "127.0.0.1:8000:8000"   # só local; Evolution acessa via rede interna
+      - "127.0.0.1:8000:8000"   # só local; a internet chega pelo Caddy
     volumes:
       - ./audio_cache:/app/audio_cache
       - ./assets:/app/assets:ro
     depends_on:
       postgres:
         condition: service_healthy
-      evolution_api:
-        condition: service_started
     networks:
       - evolution_default
 
@@ -49,22 +45,6 @@ services:
       timeout: 5s
       retries: 5
 
-  evolution_api:
-    image: evoapicloud/evolution-api:latest
-    container_name: evolution_api
-    restart: unless-stopped
-    env_file:
-      - .env.evolution
-    volumes:
-      - evolution_evolution_instances:/evolution/instances
-    ports:
-      - "127.0.0.1:8080:8080"   # manager via túnel SSH
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - evolution_default
-
   pgadmin:
     image: dpage/pgadmin4
     container_name: pgadmin
@@ -79,11 +59,29 @@ services:
     depends_on:
       - postgres
 
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    restart: unless-stopped
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN}
+    ports:
+      - "0.0.0.0:80:80"     # desafio HTTP do Let's Encrypt + redirect para HTTPS
+      - "0.0.0.0:443:443"   # webhook da Meta (só /webhook/whatsapp*, o resto é 404)
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - bot
+    networks:
+      - evolution_default
+
 volumes:
   evolution_postgres_data:
     external: true
-  evolution_evolution_instances:
-    external: true
+  caddy_data:
+  caddy_config:
 
 networks:
   evolution_default:

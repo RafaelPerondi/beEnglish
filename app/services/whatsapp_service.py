@@ -1,12 +1,14 @@
 """
-Serviço de integração com o WhatsApp via Evolution API v2.
-Responsável por enviar mensagens de texto, áudio, imagens e enquetes.
+Cliente da WhatsApp Cloud API oficial da Meta (Graph API), via httpx.
+
+Todas as funções de envio devolvem True/False e nunca lançam exceção.
+Em caso de erro, o corpo da resposta da Meta é registrado no log.
 """
 
 from __future__ import annotations
 
-import base64
 import logging
+import mimetypes
 from pathlib import Path
 
 import httpx
@@ -14,6 +16,16 @@ import httpx
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+# Limites da Cloud API
+MAX_TEXT = 4096
+MAX_CAPTION = 1024
+MAX_BUTTONS = 3
+MAX_BUTTON_TITLE = 20
+MAX_LIST_ROWS = 10
+MAX_ROW_TITLE = 24
+MAX_ROW_DESCRIPTION = 72
+MAX_LIST_BUTTON = 20
 
 _http_client: httpx.AsyncClient | None = None
 
@@ -25,145 +37,169 @@ def _get_client() -> httpx.AsyncClient:
     return _http_client
 
 
-def _base_url() -> str:
-    return f"{settings.evolution_api_url}"
+def _graph_url(path: str) -> str:
+    return f"https://graph.facebook.com/{settings.whatsapp_api_version}/{path}"
 
 
-def _headers() -> dict:
-    return {
-        "Content-Type": "application/json",
-        "apikey": settings.evolution_api_key,
-    }
+def _auth() -> dict:
+    return {"Authorization": f"Bearer {settings.whatsapp_token}"}
 
 
-def _format_phone(phone: str) -> str:
-    return phone.replace("+", "").replace("-", "").replace(" ", "")
+def _cut(text: str, limit: int) -> str:
+    """Corta o texto no limite, terminando com '…'."""
+    text = text or ""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _detect_audio_mime(path: Path) -> str:
-    mime_map = {
-        ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav",
-        ".m4a": "audio/mp4", ".opus": "audio/opus",
-    }
-    return mime_map.get(path.suffix.lower(), "audio/mpeg")
+async def _post_message(payload: dict, what: str) -> bool:
+    """POST em /{phone_number_id}/messages. Devolve True se a Meta aceitou."""
+    url = _graph_url(f"{settings.whatsapp_phone_number_id}/messages")
+    body = {"messaging_product": "whatsapp", **payload}
+    try:
+        response = await _get_client().post(url, json=body, headers=_auth())
+    except httpx.HTTPError as e:
+        logger.error("Falha de rede ao enviar %s: %s", what, e)
+        return False
+    if response.status_code >= 400:
+        logger.error("Meta recusou %s (%s): %s", what, response.status_code, response.text)
+        return False
+    logger.info("%s enviado(a) para %s", what, payload.get("to", "-"))
+    return True
 
 
-def _detect_image_mime(path: Path) -> str:
-    mime_map = {
-        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".gif": "image/gif", ".webp": "image/webp",
-    }
-    return mime_map.get(path.suffix.lower(), "image/png")
+async def _upload_media(path: Path, mime_type: str) -> str | None:
+    """Sobe um arquivo em /{phone_number_id}/media e devolve o media id."""
+    url = _graph_url(f"{settings.whatsapp_phone_number_id}/media")
+    try:
+        files = {"file": (path.name, path.read_bytes(), mime_type)}
+        data = {"messaging_product": "whatsapp", "type": mime_type}
+        response = await _get_client().post(url, data=data, files=files, headers=_auth())
+    except (OSError, httpx.HTTPError) as e:
+        logger.error("Falha ao subir mídia %s: %s", path, e)
+        return None
+    if response.status_code >= 400:
+        logger.error("Meta recusou upload de %s (%s): %s", path.name, response.status_code, response.text)
+        return None
+    return response.json().get("id")
 
 
 # ─────────────────────────────────────────────
-# Envio de mensagens
+# Envio
 # ─────────────────────────────────────────────
 
-async def send_text(phone: str, text: str) -> bool:
-    url = f"{_base_url()}/message/sendText/{settings.evolution_instance}"
-    payload = {"number": _format_phone(phone), "text": text}
-    try:
-        client = _get_client()
-        response = await client.post(url, json=payload, headers=_headers())
-        response.raise_for_status()
-        logger.info("Texto enviado para %s", phone)
-        return True
-    except httpx.HTTPError as e:
-        logger.error("Erro ao enviar texto para %s: %s", phone, e)
-        return False
+async def send_text(to: str, text: str) -> bool:
+    return await _post_message(
+        {"to": to, "type": "text", "text": {"body": _cut(text, MAX_TEXT)}},
+        "texto",
+    )
 
 
-async def send_audio(phone: str, audio_path: Path) -> bool:
-    url = f"{_base_url()}/message/sendWhatsAppAudio/{settings.evolution_instance}"
-    try:
-        audio_bytes = audio_path.read_bytes()
-        audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
-        payload = {"number": _format_phone(phone), "audio": audio_base64}
-        client = _get_client()
-        response = await client.post(url, json=payload, headers=_headers())
-        response.raise_for_status()
-        logger.info("Áudio enviado com sucesso para %s", phone)
-        return True
-    except Exception as e:
-        logger.error("Erro ao enviar áudio para %s: %s", phone, e)
-        return False
-
-
-async def send_image(phone: str, image_path: Path, caption: str = "") -> bool:
-    url = f"{_base_url()}/message/sendMedia/{settings.evolution_instance}"
-    image_bytes = image_path.read_bytes()
-    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
-    mimetype = _detect_image_mime(image_path)
-    suffix = image_path.suffix.lower().lstrip(".")
+async def send_buttons(to: str, body: str, buttons: list[tuple[str, str]]) -> bool:
+    """Mensagem com até 3 botões de resposta. buttons = [(id, título), ...]"""
     payload = {
-        "number": _format_phone(phone), "mediatype": "image",
-        "mimetype": mimetype, "caption": caption,
-        "media": image_base64, "fileName": f"feedback.{suffix}",
+        "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": _cut(body, 1024)},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": bid, "title": _cut(title, MAX_BUTTON_TITLE)}}
+                    for bid, title in buttons[:MAX_BUTTONS]
+                ]
+            },
+        },
     }
-    try:
-        client = _get_client()
-        response = await client.post(url, json=payload, headers=_headers())
-        response.raise_for_status()
-        logger.info("Imagem enviada para %s", phone)
-        return True
-    except httpx.HTTPError as e:
-        logger.error("Erro ao enviar imagem para %s: %s", phone, e)
-        return False
+    return await _post_message(payload, "botões")
 
 
-async def send_poll(phone: str, title: str, options: list[str]) -> bool:
-    """
-    Envia enquete interativa no WhatsApp.
-    O aluno toca na opção em vez de digitar.
-    Funciona com Baileys (botões tradicionais não funcionam).
-    """
-    url = f"{_base_url()}/message/sendPoll/{settings.evolution_instance}"
+def _list_row(row_id: str, title: str, description: str) -> dict:
+    row = {"id": row_id, "title": _cut(title, MAX_ROW_TITLE)}
+    if description:  # descrição é opcional; não manda string vazia
+        row["description"] = _cut(description, MAX_ROW_DESCRIPTION)
+    return row
+
+
+async def send_list(
+    to: str, body: str, button_label: str, rows: list[tuple[str, str, str]],
+) -> bool:
+    """Mensagem de lista com até 10 linhas. rows = [(id, título, descrição), ...]"""
     payload = {
-        "number": _format_phone(phone),
-        "name": title,
-        "selectableCount": 1,
-        "values": options,
+        "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "list",
+            "body": {"text": _cut(body, 4096)},
+            "action": {
+                "button": _cut(button_label, MAX_LIST_BUTTON),
+                "sections": [{
+                    "title": "Opções",
+                    "rows": [_list_row(rid, title, desc) for rid, title, desc in rows[:MAX_LIST_ROWS]],
+                }],
+            },
+        },
     }
-    try:
-        client = _get_client()
-        response = await client.post(url, json=payload, headers=_headers())
-        response.raise_for_status()
-        logger.info("Enquete enviada para %s", phone)
-        return True
-    except httpx.HTTPError as e:
-        logger.error("Erro ao enviar enquete para %s: %s", phone, e)
+    return await _post_message(payload, "lista")
+
+
+async def send_image(to: str, path: Path, caption: str | None = None) -> bool:
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    media_id = await _upload_media(path, mime)
+    if not media_id:
         return False
+    image = {"id": media_id}
+    if caption:
+        image["caption"] = _cut(caption, MAX_CAPTION)
+    return await _post_message({"to": to, "type": "image", "image": image}, "imagem")
+
+
+async def send_audio(to: str, path: Path, voice: bool = True) -> bool:
+    """Envia áudio. Com voice=True (arquivo .ogg/opus) aparece como mensagem de voz."""
+    mime = "audio/ogg" if path.suffix.lower() in (".ogg", ".opus") else "audio/mpeg"
+    media_id = await _upload_media(path, mime)
+    if not media_id:
+        return False
+    audio = {"id": media_id}
+    if voice:
+        audio["voice"] = True
+    return await _post_message({"to": to, "type": "audio", "audio": audio}, "áudio")
+
+
+async def mark_as_read(message_id: str, typing: bool = True) -> bool:
+    """Marca a mensagem como lida e, se typing=True, mostra 'digitando…' para o aluno."""
+    payload = {"status": "read", "message_id": message_id}
+    if typing:
+        payload["typing_indicator"] = {"type": "text"}
+    return await _post_message(payload, "confirmação de leitura")
 
 
 # ─────────────────────────────────────────────
 # Download de mídia
 # ─────────────────────────────────────────────
 
-async def download_media(media_url: str, save_path: Path) -> Path:
+async def download_media(media_id: str, dest_path: Path) -> bool:
+    """Busca a URL da mídia em /{media_id} e baixa o arquivo (também com Bearer)."""
+    client = _get_client()
     try:
-        client = _get_client()
-        response = await client.get(media_url, headers=_headers())
-        response.raise_for_status()
-        save_path.write_bytes(response.content)
-        logger.info("Mídia baixada: %s", save_path)
-        return save_path
-    except httpx.HTTPError as e:
-        logger.error("Erro ao baixar mídia: %s", e)
-        raise
+        meta = await client.get(_graph_url(media_id), headers=_auth())
+        if meta.status_code >= 400:
+            logger.error("Meta recusou info da mídia %s (%s): %s", media_id, meta.status_code, meta.text)
+            return False
+        media_url = meta.json().get("url")
+        if not media_url:
+            logger.error("Mídia %s sem url na resposta da Meta", media_id)
+            return False
 
-
-async def get_media_base64(message_id: str) -> dict:
-    url = f"{_base_url()}/chat/getBase64FromMediaMessage/{settings.evolution_instance}"
-    payload = {"message": {"key": {"id": message_id}}, "convertToMp4": False}
-    try:
-        client = _get_client()
-        response = await client.post(url, json=payload, headers=_headers())
-        response.raise_for_status()
-        return response.json()
-    except httpx.HTTPError as e:
-        logger.error("Erro ao obter mídia base64: %s", e)
-        raise
+        response = await client.get(media_url, headers=_auth())
+        if response.status_code >= 400:
+            logger.error("Falha ao baixar mídia %s (%s): %s", media_id, response.status_code, response.text[:500])
+            return False
+        dest_path.write_bytes(response.content)
+        logger.info("Mídia baixada: %s", dest_path)
+        return True
+    except (OSError, httpx.HTTPError, ValueError) as e:
+        logger.error("Erro ao baixar mídia %s: %s", media_id, e)
+        return False
 
 
 async def close() -> None:

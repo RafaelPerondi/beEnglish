@@ -120,7 +120,7 @@ class UserRepository:
     async def get_or_create_conversation(self, user_id: uuid.UUID) -> Conversation:
         """
         Busca conversa ativa ou cria uma nova.
-        Equivalente ao session_manager.get() anterior.
+        Ponto de entrada usado pelo webhook a cada mensagem.
         """
         conv = await self.get_active_conversation(user_id)
         if conv is None:

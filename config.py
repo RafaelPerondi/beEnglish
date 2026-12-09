@@ -29,16 +29,17 @@ class Settings(BaseSettings):
     # OpenAI
     openai_api_key: str
 
-    # Evolution API
-    evolution_api_url: str = "http://localhost:8080"
-    evolution_api_key: str = ""
-    evolution_instance: str = "english-teacher"
+    # WhatsApp Cloud API (Meta)
+    whatsapp_token: str
+    whatsapp_app_secret: str
+    whatsapp_verify_token: str
+    whatsapp_phone_number_id: str
+    whatsapp_waba_id: str = ""
+    whatsapp_api_version: str = "v25.0"
+    public_domain: str = ""
 
-    # PostgreSQL  ← NOVO
-    database_url: str = "postgresql+asyncpg://evo_user:SenhaForte123@localhost:5432/evolution"
-
-    # ngrok
-    ngrok_url: str = ""
+    # PostgreSQL (obrigatório no .env, sem senha padrão no código)
+    database_url: str
 
     # Servidor
     server_host: str = "0.0.0.0"

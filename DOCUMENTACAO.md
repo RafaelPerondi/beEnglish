@@ -1,6 +1,6 @@
 # English Teacher Bot — Documentação do código
 
-> Retrato do projeto em **09/12/2026**: o que existe, como funciona, como operar e o que ainda precisa de atenção.
+> Retrato do projeto em **09/12/2026**, depois da migração da Evolution API para a **WhatsApp Cloud API oficial da Meta** (branch `cloud-api`).
 
 ---
 
@@ -10,11 +10,13 @@ Um bot de WhatsApp que **ensina inglês conversando**. O aluno manda mensagens d
 
 1. **Corrige** o que o aluno escreveu ou falou (erros, versão corrigida, dicas em português).
 2. **Continua a conversa** sobre um tema escolhido, adaptando o vocabulário ao nível do aluno.
-3. Nas respostas por **áudio**, também gera uma **imagem de feedback** com nota e responde **em áudio**.
+3. Nas respostas por **áudio**, também gera uma **imagem de feedback** com nota e responde **com uma mensagem de voz**.
 
 Tudo fica salvo em PostgreSQL: alunos, conversas, mensagens, correções e progresso.
 
-**Tecnologias:** Python 3.11 · FastAPI · Uvicorn · SQLAlchemy 2.0 (async) + asyncpg · OpenAI (GPT-4o-mini, Whisper, TTS) · Pillow · Evolution API v2 (gateway de WhatsApp) · Docker Compose.
+**Tecnologias:** Python 3.11 · FastAPI · Uvicorn · SQLAlchemy 2.0 (async) + asyncpg · OpenAI (GPT-4o-mini, Whisper, TTS) · Pillow · **WhatsApp Cloud API (Graph API, chamada direto com httpx, sem SDK)** · Caddy (HTTPS) · Docker Compose.
+
+**Número do bot:** +55 47 8481-9781 (`WHATSAPP_PHONE_NUMBER_ID=1428015647071607`, WABA `1191918779880425`).
 
 ---
 
@@ -24,28 +26,35 @@ Tudo fica salvo em PostgreSQL: alunos, conversas, mensagens, correções e progr
  Celular do aluno
        │  (WhatsApp)
        ▼
-┌──────────────────┐   webhook (POST)                ┌────────────────────┐
-│  Evolution API   │ ─────────────────────────────▶  │  english-bot       │
-│  (evolution_api) │  http://english-bot:8000/       │  FastAPI :8000     │
-│  :8080           │       webhook/messages          │                    │
-│                  │ ◀─────────────────────────────  │  envia texto,      │
-└────────┬─────────┘  REST: sendText, sendPoll,      │  áudio, imagem,    │
-         │            sendMedia, sendWhatsAppAudio   │  enquete           │
-         │                                           └───┬──────────┬─────┘
-         │                                               │          │
-         ▼                                               ▼          ▼
-┌──────────────────────────────────────────┐      ┌──────────┐  ┌──────────┐
-│ PostgreSQL 15 (postgres) — banco evolution│◀────│ SQLAlch. │  │ OpenAI   │
-│  • tabelas da Evolution (Prisma)          │      └──────────┘  │ API      │
-│  • tabelas do bot (users, messages…)      │                    └──────────┘
-└──────────────────────────────────────────┘
-         ▲
-         │  pgAdmin (:5050) para inspecionar o banco
+┌────────────────────────┐   POST https://englishteacherbot.duckdns.org/webhook/whatsapp
+│  Meta / WhatsApp       │ ──────────────────────────────┐   (assinado com X-Hub-Signature-256)
+│  Cloud API             │                               ▼
+│  graph.facebook.com    │                      ┌──────────────────┐
+│                        │                      │  caddy :80/:443  │  HTTPS automático (Let's Encrypt)
+│                        │                      │  só /webhook/    │  qualquer outra rota → 404
+│                        │                      │  whatsapp*       │
+│                        │                      └────────┬─────────┘
+│                        │                               │ http://english-bot:8000 (rede interna)
+│                        │                               ▼
+│                        │  POST /{phone_id}/messages ┌──────────────────┐
+│                        │ ◀───────────────────────── │  english-bot     │
+│                        │  POST /{phone_id}/media    │  FastAPI :8000   │──▶ OpenAI API
+│                        │  GET  /{media_id}          │  (127.0.0.1)     │
+└────────────────────────┘  (Bearer WHATSAPP_TOKEN)   └────────┬─────────┘
+                                                               ▼
+                                         ┌──────────────────────────────────────┐
+                                         │ PostgreSQL 15 (postgres), banco      │
+                                         │ evolution: tabelas do bot (users,     │
+                                         │ messages…) + tabelas antigas da       │
+                                         │ Evolution (PascalCase, não usadas)    │
+                                         └──────────────────────────────────────┘
+                                                  ▲  pgAdmin (127.0.0.1:5050)
 ```
 
-- A **Evolution API** mantém a sessão do WhatsApp. Cada mensagem recebida vira um POST no webhook do bot.
-- O **bot** processa a mensagem e responde chamando a REST API da Evolution.
-- A Evolution e o bot usam o **mesmo banco** `evolution`, com tabelas separadas: as da Evolution têm nomes em PascalCase (`Message`, `Instance`…) e as do bot em minúsculas (`messages`, `users`…).
+- A **Meta** entrega cada evento com um POST no webhook público. O **Caddy** termina o TLS e só deixa passar `/webhook/whatsapp*`.
+- O bot **valida a assinatura**, responde **200 na hora** e processa a mensagem em **background**.
+- As respostas saem por chamadas REST à Graph API (`https://graph.facebook.com/v25.0/...`) com o token Bearer.
+- O banco continua se chamando `evolution` (é o mesmo volume de antes). As tabelas da Evolution em PascalCase ficaram lá, intactas, e o bot não as usa.
 
 ---
 
@@ -57,16 +66,18 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 |---|---|---|---|---|
 | `bot` | `english-bot` | build do `Dockerfile` | `127.0.0.1:8000` | O bot (FastAPI) |
 | `postgres` | `postgres` | `postgres:15` | `127.0.0.1:5432` | Banco de dados |
-| `evolution_api` | `evolution_api` | `evoapicloud/evolution-api:latest` | `127.0.0.1:8080` | Gateway WhatsApp |
 | `pgadmin` | `pgadmin` | `dpage/pgadmin4` | `127.0.0.1:5050` | Interface web do banco |
+| `caddy` | `caddy` | `caddy:2` | **`0.0.0.0:80` e `0.0.0.0:443`** | HTTPS público, só para o webhook |
 
-**Recursos externos.** A rede `evolution_default` e os volumes `evolution_postgres_data` (dados do banco) e `evolution_evolution_instances` (sessão do WhatsApp) são `external: true`. Eles já existem no servidor e não são criados pelo compose. Num servidor novo, seria preciso criá-los antes com `docker network create` e `docker volume create`.
+**Caddy.** O `Caddyfile` usa `{$PUBLIC_DOMAIN}`, que vem do `.env`. O certificado é emitido e renovado sozinho, e fica no volume `caddy_data`. Só `/webhook/whatsapp*` é encaminhado para `english-bot:8000`. Qualquer outra rota, incluindo `/health` e `/docs`, responde **404** para a internet. HTTP (porta 80) redireciona para HTTPS.
 
-**Todas as portas ficam presas em `127.0.0.1`**, ou seja, não são acessíveis pela internet. Para acessar o manager ou o pgAdmin do seu computador, use um túnel SSH (ver seção 9).
+**Recursos externos.** A rede `evolution_default` e o volume `evolution_postgres_data` (dados do banco) são `external: true`: já existem no servidor e não são criados pelo compose. Os volumes `caddy_data` e `caddy_config` são criados pelo compose.
 
-**Dockerfile:** `python:3.11-slim` com fontes DejaVu (usadas pela imagem de feedback), `libpq5` e `curl`. Instala `requirements.txt`, copia o código e roda `python main.py`. Tem um healthcheck em `GET /health` a cada 30s.
+**Evolution API (desativada).** O serviço saiu do compose. O arquivo `.env.evolution` e o volume `evolution_evolution_instances` **continuam no disco**, mas não são usados. Podem ser apagados quando você tiver certeza de que não vai voltar atrás.
 
-**Volumes do bot:** `./audio_cache` (imagens e áudios gerados) e `./assets` (somente leitura).
+**Dockerfile:** `python:3.11-slim` com fontes DejaVu (para a imagem de feedback), `libpq5`, `curl` e **`ffmpeg`**. Healthcheck em `GET /health` a cada 30s. O `.dockerignore` exclui `.env` e `.env.*`, então nenhum segredo fica gravado na imagem. As variáveis entram pelo `env_file` do compose.
+
+**Volumes do bot:** `./audio_cache` (áudios recebidos, voz gerada e imagens) e `./assets` (somente leitura).
 
 ---
 
@@ -76,28 +87,30 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 | Variável | Uso |
 |---|---|
 | `OPENAI_API_KEY` | Chave da OpenAI (**obrigatória**) |
-| `EVOLUTION_API_URL` | `http://evolution_api:8080` (nome interno do container) |
-| `EVOLUTION_API_KEY` | Chave global da Evolution (tem que ser igual a `AUTHENTICATION_API_KEY` do `.env.evolution`) |
-| `EVOLUTION_INSTANCE` | `english-teacher` |
-| `DATABASE_URL` | `postgresql+asyncpg://evo_user:<senha>@postgres:5432/evolution` |
-| `POSTGRES_PASSWORD` | Senha do Postgres. Só tem efeito na **primeira** criação do volume; depois disso a troca é feita com `ALTER USER` |
+| `WHATSAPP_TOKEN` | Token de acesso da Graph API (Bearer). **Segredo** (**obrigatória**) |
+| `WHATSAPP_APP_SECRET` | App Secret do app na Meta, usado para validar `X-Hub-Signature-256`. **Segredo** (**obrigatória**) |
+| `WHATSAPP_VERIFY_TOKEN` | Token aleatório (`openssl rand -hex 32`) que também é colado no painel da Meta para verificar o webhook (**obrigatória**) |
+| `WHATSAPP_PHONE_NUMBER_ID` | `1428015647071607` (**obrigatória**) |
+| `WHATSAPP_WABA_ID` | `1191918779880425` (referência; usado só para administração) |
+| `WHATSAPP_API_VERSION` | `v25.0` |
+| `PUBLIC_DOMAIN` | `englishteacherbot.duckdns.org`, usado pelo Caddy |
+| `DATABASE_URL` | `postgresql+asyncpg://evo_user:<senha>@postgres:5432/evolution` (**obrigatória**, não tem mais senha padrão no código) |
+| `POSTGRES_PASSWORD` | Senha do Postgres. Só tem efeito na **primeira** criação do volume; depois a troca é feita com `ALTER USER` |
 | `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` | Login do pgAdmin |
 | `SERVER_HOST` / `SERVER_PORT` | `0.0.0.0` / `8000` |
 | `SESSION_TIMEOUT_MINUTES` | Opcional, padrão 60. Tempo sem mensagens até a conversa expirar |
-| `NGROK_URL` | Legado, só usado pelo `setup_webhook.py` |
 
-### `.env.evolution`, lido pela Evolution API
-Configura o banco (`DATABASE_CONNECTION_URI`, que precisa ter a **mesma senha** do Postgres), a chave `AUTHENTICATION_API_KEY`, o cache local (sem Redis), o que é salvo no banco, o fuso `America/Sao_Paulo` e o `SERVER_URL`.
+Removidas: `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE` e `NGROK_URL`.
 
-> ⚠️ **Ao trocar uma senha ou chave, troque nos dois arquivos** e recrie os containers com `docker compose up -d --force-recreate`. Um `restart` não relê o `.env`.
+> ⚠️ Depois de mudar o `.env`, recrie os containers com `docker compose up -d --force-recreate bot caddy`. Um `restart` não relê o `.env`.
 
-Os arquivos `.env*` são ignorados pelo git (`.gitignore`). `.env.example` é o modelo.
+Os arquivos `.env*` são ignorados pelo git (`.gitignore`) e pelo build (`.dockerignore`). `.env.example` é o modelo, sem valores reais. Para conferir se uma variável existe sem mostrar o valor: `grep -c '^WHATSAPP_TOKEN=' .env`.
 
 ---
 
 ## 5. Fluxo da conversa (máquina de estados)
 
-Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o campo `state`. O webhook decide o que fazer conforme esse estado:
+Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o campo `state`. O processamento em background decide o que fazer conforme esse estado:
 
 ```
  new ──▶ waiting_name ──▶ waiting_level ──▶ waiting_topic ──▶ chatting
@@ -108,32 +121,48 @@ Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o 
 | Estado | O bot faz | Espera do aluno |
 |---|---|---|
 | `new` | Manda as boas-vindas e conta +1 sessão no progresso | qualquer mensagem |
-| `waiting_name` | Salva o nome e envia a **enquete de nível** | o nome |
-| `waiting_level` | Salva o nível e envia a **enquete de tema** | voto na enquete, ou texto `A`/`B`/`C` |
-| `waiting_topic` | Salva o tema e gera a **primeira mensagem** com o GPT | voto na enquete ou um tema digitado ("Outro") |
+| `waiting_name` | Salva o nome e envia os **botões de nível** (a saudação vai no corpo da mesma mensagem) | o nome |
+| `waiting_level` | Salva o nível e envia a **lista de temas** | botão `level_A`/`level_B`/`level_C`, ou texto `A`/`B`/`C` |
+| `waiting_topic` | Salva o tema e manda, numa mensagem só, o aviso de início e a **primeira pergunta** do GPT | linha da lista (`topic_...`) ou um tema digitado. "Outro" (`topic_other`) pede o tema por texto |
 | `chatting` | Corrige e responde (ver abaixo) | texto ou áudio em inglês |
 
-**Níveis:** A = Iniciante (A1-A2), B = Intermediário (B1-B2), C = Avançado (C1-C2).
-**Temas da enquete:** Viagens e Culturas, Tecnologia e Inovação, Filmes e Séries, Esportes e Fitness, Música e Arte, Gastronomia, Negócios e Carreira, Outro.
+**Níveis (botões):** `level_A` = A - Iniciante (A1-A2), `level_B` = B - Intermediário (B1-B2), `level_C` = C - Avançado (C1-C2).
+**Temas (lista):** `topic_travel` Viagens e Culturas, `topic_tech` Tecnologia e Inovação, `topic_movies` Filmes e Séries, `topic_sports` Esportes e Fitness, `topic_music` Música e Arte, `topic_food` Gastronomia, `topic_business` Negócios e Carreira, `topic_other` Outro.
 
-**Quando uma conversa expira.** A conversa é considerada ativa se `state != 'ended'` e se a última atividade foi há menos de `SESSION_TIMEOUT_MINUTES` (60 min). Passado esse tempo, a próxima mensagem cria uma conversa nova e o fluxo **recomeça do início**, inclusive perguntando o nome de novo.
+**Tipos de mensagem aceitos:** `text`, `audio` e `interactive` (`button_reply` e `list_reply`). Uma `reaction` (emoji numa mensagem do bot) é ignorada sem resposta. Qualquer outro tipo (imagem, figurinha, vídeo, localização…) recebe uma resposta curta pedindo texto ou áudio em inglês.
 
-### Em `chatting`, quando o aluno manda **texto**
+**Toda mensagem recebida** é marcada como lida com o indicador "digitando…" (`mark_as_read`, que não é cobrado) enquanto o bot processa.
+
+**Quando uma conversa expira.** A conversa é ativa se `state != 'ended'` e a última atividade foi há menos de `SESSION_TIMEOUT_MINUTES` (60 min). Passado esse tempo, a próxima mensagem cria uma conversa nova e o fluxo **recomeça do início**, inclusive perguntando o nome de novo.
+
+### Em `chatting`, quando o aluno manda **texto** → **1 mensagem**
 1. Salva a mensagem e incrementa o progresso.
 2. `correct_text` → GPT devolve um JSON com `original`, `corrected`, `errors[]`, `tips[]` e `encouragement`.
 3. Salva a correção (tabelas `corrections`, `correction_errors`, `correction_tips`).
-4. Envia a correção formatada no WhatsApp (✗ ~errado~ → *certo*, regra, versão melhor, dicas). Se não houver erros, envia só um ✅.
-5. Monta o histórico (últimas 30 mensagens) e gera a resposta da conversa com `chat_response`.
-6. Envia a resposta em texto, em itálico.
+4. Monta o histórico (últimas 30 mensagens, que já terminam com a mensagem do aluno) e gera a resposta com `chat_response`.
+5. Envia **uma única mensagem**: a correção formatada (✗ ~errado~ → *certo*, regra, versão melhor, dicas), uma linha separadora `━━━━━━━━━━━━` e a resposta da conversa em itálico. Sem erros, a correção vira só um ✅.
 
-### Em `chatting`, quando o aluno manda **áudio**
-1. Envia "🔄 Um momento…".
-2. Baixa o áudio (base64 pela Evolution, com fallback para a URL da mídia) e salva em `audio_cache/*.ogg`.
-3. Transcreve com o **Whisper** (`language="en"`).
+### Em `chatting`, quando o aluno manda **áudio** → **3 mensagens**
+1. "Digitando…" via `mark_as_read` (no lugar da antiga mensagem "🔄 Um momento…").
+2. Baixa o áudio pela Graph API (`GET /{media_id}` → url → `GET` da url com Bearer) para `audio_cache/*.ogg`.
+3. Converte para mp3 16kHz mono com `ffmpeg` (assíncrono) e transcreve com o **Whisper** (`language="en"`).
 4. Salva e corrige a transcrição, igual ao fluxo de texto.
-5. Gera a **imagem de feedback** (PNG) e envia.
-6. Envia as dicas em texto.
-7. Gera a resposta, converte em **áudio com TTS** (voz `nova`) e envia o áudio e o texto.
+5. Envia a **imagem de feedback** com as **dicas na legenda** (até 1024 caracteres).
+6. Gera a resposta, converte em **voz** com TTS (`opus` → `.ogg`) e envia como **mensagem de voz** (`"voice": true`).
+7. Envia o texto da resposta.
+
+### Mensagens enviadas por turno
+
+| Turno | Antes (Evolution) | Agora (Cloud API) |
+|---|---|---|
+| Texto | 2 (correção + resposta) | **1** |
+| Áudio | 5 ("um momento" + imagem + dicas + áudio + texto) | **3** (imagem com dicas + voz + texto) |
+| Nome → nível | 2 (texto + enquete) | 1 (botões) |
+| Nível → tema | 2 (texto + enquete) | 1 (lista) |
+| Tema → início | 2 (aviso + primeira pergunta) | 1 |
+
+### Custo das mensagens
+**Desde 1º/10/2026, a Meta cobra também as mensagens de serviço** (as respostas que o bot envia dentro da janela de 24h aberta pelo aluno), **por mensagem entregue**, com **franquia de 1.000 mensagens grátis por número por mês**. Por isso o bot agrupa o conteúdo no menor número possível de mensagens. `mark_as_read` e o indicador "digitando…" não são mensagens e não são cobrados. Os valores e o consumo aparecem no painel da Meta (WhatsApp Manager → Insights/Faturamento).
 
 ### Separação entre corrigir e conversar
 São dois prompts diferentes, de propósito:
@@ -149,55 +178,69 @@ English-App/
 ├── main.py                  # Entrypoint: logging, cria o app, sobe o uvicorn
 ├── config.py                # Settings (pydantic) lidas do .env; cria audio_cache/ e assets/fonts/
 ├── requirements.txt         # Dependências Python
-├── Dockerfile               # Imagem do bot
-├── docker-compose.yml       # Stack completa (bot, postgres, evolution, pgadmin)
+├── Dockerfile               # Imagem do bot (com ffmpeg)
+├── docker-compose.yml       # Stack: bot, postgres, pgadmin, caddy
+├── Caddyfile                # HTTPS público: só /webhook/whatsapp*, o resto é 404
 ├── 001_schema.sql           # Schema canônico do banco do bot (aplicado manualmente)
-├── setup_webhook.py         # Legado: registra o webhook usando NGROK_URL (NÃO usar mais)
-├── README.md / CLAUDE.md    # Docs anteriores / guia para o Claude Code
+├── README.md / CLAUDE.md    # README antigo (desatualizado) / guia para o Claude Code
 ├── DOCUMENTACAO.md          # Este arquivo
 ├── assets/fonts/            # Vazio, as fontes vêm do sistema (DejaVu)
-├── audio_cache/             # Saída: .ogg recebidos, .mp3 gerados, .png de feedback
+├── audio_cache/             # Saída: .ogg recebidos, .mp3 convertidos, .ogg de voz, .png de feedback
 └── app/
-    ├── server.py            # create_app(): FastAPI, CORS, lifespan (init/close do DB e do HTTP), /health e /
+    ├── server.py            # create_app(): FastAPI, CORS, lifespan, /health (SELECT 1) e /
     ├── routes/
-    │   └── webhook.py       # ★ O coração do bot: recebe o webhook e executa a máquina de estados
+    │   └── webhook.py       # ★ GET/POST /webhook/whatsapp, assinatura, dedup, background, máquina de estados
     ├── database/
     │   ├── connection.py    # Engine async, pool, get_db() (commit/rollback automático)
     │   ├── models.py        # Modelos SQLAlchemy (espelham o 001_schema.sql)
     │   └── repository.py    # UserRepository: o único ponto que mexe no banco
     ├── services/
-    │   ├── openai_service.py    # GPT (chat/correção/primeira msg), Whisper, TTS
-    │   ├── whatsapp_service.py  # Cliente HTTP da Evolution API
-    │   ├── image_service.py     # Gera a imagem de feedback com Pillow
-    │   └── session_manager.py   # LEGADO, não é usado
+    │   ├── openai_service.py    # GPT (chat/correção/primeira msg), Whisper, TTS (opus)
+    │   ├── whatsapp_service.py  # Cliente da WhatsApp Cloud API (Graph API via httpx)
+    │   └── image_service.py     # Gera a imagem de feedback com Pillow
     ├── models/
-    │   └── session.py       # Enums ConversationState e EnglishLevel (usados); Session/ChatMessage (legado)
+    │   └── session.py       # Enums ConversationState e EnglishLevel
     └── utils/
         └── helpers.py       # generate_id, clean_text, is_valid_level, setup_logging
 ```
+
+Removidos na migração: `setup_webhook.py` (registrava o webhook da Evolution via ngrok), `app/services/session_manager.py` e as classes `Session`/`ChatMessage` (sessões em memória, substituídas pelo banco há tempos).
 
 Arquivos `*.bak` e `.env.broken-*`, `.env.pre-docker-compose`, `.env.bak-*` são **backups manuais**, não código.
 
 ### Detalhes por módulo
 
 **`app/routes/webhook.py`**
-- `POST /webhook/messages`: aceita só o evento `messages.upsert`. Ignora mensagens do próprio bot (`fromMe`) e a criação de enquetes.
-- Descobre o telefone pelo `remoteJid` ou, em contatos com `@lid`, pelo `senderPn`.
-- `_extract_text`: lê `conversation` e `extendedTextMessage`.
-- `_extract_poll_response`: reconhece os vários formatos de voto que a Evolution já usou (`pollUpdateMessage`, `pollResponseMessage` e `body`).
-- Os textos que o bot manda em português ficam no dicionário `MESSAGES`.
-- Se der qualquer exceção, registra o traceback e manda "😅 Ops! Algo deu errado" para o aluno.
+- `GET /webhook/whatsapp`: se `hub.mode == "subscribe"` e `hub.verify_token` bate com `WHATSAPP_VERIFY_TOKEN` (comparação com `hmac.compare_digest`), devolve `hub.challenge` em texto puro. Caso contrário, **403**.
+- `POST /webhook/whatsapp`:
+  1. Lê o **corpo bruto** e calcula HMAC-SHA256 com `WHATSAPP_APP_SECRET`. Compara com `X-Hub-Signature-256` (`sha256=<hex>`) usando `hmac.compare_digest`. Se for inválida ou estiver ausente, **403**.
+  2. Percorre `entry[].changes[].value.messages[]`. `statuses` (enviado/entregue/lido) é ignorado.
+  3. **Deduplicação** por `wamid`: um dict em memória guarda os ids vistos por 1h. Se a Meta reenviar o evento, ele é descartado.
+  4. Cria uma `asyncio.Task` por mensagem (a referência fica num `set` até ela terminar) e responde **200** na hora.
+- `_handle_incoming`: marca como lida com "digitando…", trata `/reset`, filtra tipos não suportados e chama a máquina de estados. Se der exceção, registra o traceback e manda "😅 Ops! Algo deu errado".
+- Telefone: o campo `from` (`wa_id`) é usado como está, tanto para salvar quanto para responder.
+- Os textos em português ficam no dicionário `MESSAGES`, e as opções em `LEVEL_BUTTONS` e `TOPICS`.
 
-**`app/services/openai_service.py`**: todas as chamadas usam `gpt-4o-mini`.
+**`app/services/whatsapp_service.py`**: um `httpx.AsyncClient` reutilizado (timeout 30s). Todas as funções devolvem `True`/`False`, **nunca lançam exceção** e registram no log o corpo de erro da Meta.
+
+| Função | Endpoint | Limites aplicados (corta com "…") |
+|---|---|---|
+| `send_text(to, text)` | `POST /{phone_id}/messages` | 4096 caracteres |
+| `send_buttons(to, body, [(id, título)])` | idem, `interactive.button` | até 3 botões, título até 20 |
+| `send_list(to, body, rótulo, [(id, título, descrição)])` | idem, `interactive.list` | até 10 linhas, título até 24, descrição até 72 |
+| `send_image(to, path, caption=None)` | `POST /{phone_id}/media` (multipart) + envio por id | legenda até 1024 |
+| `send_audio(to, path, voice=True)` | upload + envio com `"voice": true` | `.ogg` opus |
+| `mark_as_read(message_id, typing=True)` | `status: read` + `typing_indicator` | — |
+| `download_media(media_id, dest)` | `GET /{media_id}` → `GET url` (Bearer) | — |
+
+**`app/services/openai_service.py`**: todas as chamadas de texto usam `gpt-4o-mini`.
 | Função | Modelo | Parâmetros |
 |---|---|---|
-| `chat_response` | gpt-4o-mini | temp 0.8, até 300 tokens |
+| `chat_response(session_data)` | gpt-4o-mini | temp 0.8, até 300 tokens. Usa o histórico do banco, que já termina com a mensagem do aluno |
 | `generate_first_message` | gpt-4o-mini | temp 0.8, até 300 tokens |
 | `correct_text` | gpt-4o-mini | temp 0.3, até 500 tokens; se o JSON vier inválido, usa um fallback |
-| `transcribe_audio` | whisper-1 | tenta converter com `ffmpeg` para 16kHz mono e, se falhar, usa o `.ogg` original |
-| `text_to_speech` | tts-1 | voz `nova`, mp3 |
-
-**`app/services/whatsapp_service.py`**: um `httpx.AsyncClient` reutilizado, com timeout de 30s. Funções: `send_text`, `send_audio` (base64), `send_image` (base64 via `sendMedia`), `send_poll` (enquete com 1 escolha), `get_media_base64` e `download_media`. As funções de envio devolvem `True`/`False` e não lançam exceção.
+| `transcribe_audio` | whisper-1 | converte com `ffmpeg` (`asyncio.create_subprocess_exec`, timeout 30s) para mp3 16kHz mono; se falhar, usa o `.ogg` original |
+| `text_to_speech` | tts-1 | voz `nova`, `response_format="opus"`, salva `.ogg` |
 
 **`app/services/image_service.py`**: gera uma imagem vertical de 1080×1920 ou mais, no estilo iOS, com fundo pêssego e cartões "glass":
 - Anel de **score**, calculado como a % de palavras sem erro, desenhado com supersampling de 6× para ficar nítido.
@@ -218,7 +261,7 @@ Arquivos `*.bak` e `.env.broken-*`, `.env.pre-docker-compose`, `.env.bak-*` são
 
 ## 7. Banco de dados (tabelas do bot)
 
-Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferramenta de migração. Usa as extensões `uuid-ossp` e `pgcrypto`, e um trigger `fn_update_timestamp` atualiza o `updated_at`.
+Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferramenta de migração. Usa as extensões `uuid-ossp` e `pgcrypto`, e um trigger `fn_update_timestamp` atualiza o `updated_at`. **A migração não alterou o schema nem apagou dados.**
 
 | Tabela | Colunas principais | Para quê |
 |---|---|---|
@@ -231,7 +274,7 @@ Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferram
 | `correction_tips` | correction_id, tip_text | Dicas |
 | `learning_paths`, `lessons`, `user_lessons` | — | **Ainda não usadas**, preparadas para um currículo estruturado |
 
-**Volume atual:** 4 usuários, 42 conversas, 145 mensagens e 62 correções.
+**Formato do telefone.** `users.phone` guarda só dígitos, no mesmo formato do `wa_id` da Cloud API (ex.: `554796962810`). Os 4 alunos vindos da Evolution já estavam assim (sem `@s.whatsapp.net`), então **não foi preciso UPDATE**. Atenção: alguns números brasileiros antigos ficam registrados no WhatsApp **sem o 9º dígito** (12 dígitos). O bot usa o `wa_id` como a Meta envia. Se um aluno antigo aparecer como aluno novo, compare o `from` do log com o `phone` salvo.
 
 Ainda não são preenchidos pelo código: `total_errors_fixed`, `streak_days` e `is_active`.
 
@@ -239,12 +282,15 @@ Ainda não são preenchidos pelo código: `total_errors_fixed`, `streak_days` e 
 
 ## 8. Endpoints HTTP do bot
 
-| Método | Rota | Descrição |
-|---|---|---|
-| `POST` | `/webhook/messages` | Recebe os eventos da Evolution API |
-| `GET` | `/health` | `{"status":"online","database":"connected"}` |
-| `GET` | `/` | Nome e versão |
-| `GET` | `/docs` | Swagger automático do FastAPI |
+| Método | Rota | Público (via Caddy)? | Descrição |
+|---|---|---|---|
+| `GET` | `/webhook/whatsapp` | ✅ | Verificação do webhook (`hub.challenge`) |
+| `POST` | `/webhook/whatsapp` | ✅ | Eventos da Meta (assinados) |
+| `GET` | `/health` | ❌ só `localhost:8000` | Faz `SELECT 1` no banco: `200 {"status":"online","database":"connected"}` ou `503 {"status":"degraded","database":"unavailable"}` |
+| `GET` | `/` | ❌ | Nome e versão |
+| `GET` | `/docs` | ❌ | Swagger automático do FastAPI |
+
+**URL de callback (painel da Meta):** `https://englishteacherbot.duckdns.org/webhook/whatsapp`
 
 ---
 
@@ -258,32 +304,43 @@ docker compose up -d --build
 
 # Status e logs
 docker compose ps
-docker compose logs -f bot
-docker compose logs -f evolution_api
+docker compose logs -f bot            # mensagens recebidas, envios, erros da Meta
+docker compose logs -f caddy          # certificado e acessos HTTPS
 
-# Recarregar o .env depois de trocar senhas ou chaves
-docker compose up -d --force-recreate
+# Recarregar o .env depois de trocar tokens ou senhas
+docker compose up -d --force-recreate bot caddy
 
-# Saúde
+# Saúde (local)
 curl localhost:8000/health
-curl localhost:8080/
 
-# Estado do WhatsApp
-curl -H "apikey: $EVOLUTION_API_KEY" localhost:8080/instance/connectionState/english-teacher
+# Verificação do webhook pela internet (sem imprimir o token)
+VT=$(grep '^WHATSAPP_VERIFY_TOKEN=' .env | cut -d= -f2-)
+curl "https://englishteacherbot.duckdns.org/webhook/whatsapp?hub.mode=subscribe&hub.verify_token=$VT&hub.challenge=123"   # → 123
 
 # Entrar no banco
 docker exec -it postgres psql -U evo_user -d evolution
 ```
 
-**Acessar o manager da Evolution ou o pgAdmin do seu computador** (as portas não estão abertas na internet):
+**Configuração no painel da Meta** (developers.facebook.com → seu app → WhatsApp → Configuração):
+1. Webhook → *Editar*: URL de callback `https://englishteacherbot.duckdns.org/webhook/whatsapp` e o `WHATSAPP_VERIFY_TOKEN` do `.env` → *Verificar e salvar*.
+2. Campos do webhook → *Gerenciar* → assinar **`messages`**.
+3. Ativar a assinatura do app na WABA (toggle "Assinar webhooks"). Para conferir: `GET /v25.0/1191918779880425/subscribed_apps` deve listar o app.
+
+**Testar um POST assinado sem expor o secret:**
 ```bash
-ssh -L 8080:localhost:8080 -L 5050:localhost:5050 root@88.99.186.23
-# depois abra http://localhost:8080/manager  e  http://localhost:5050
+SEC=$(grep '^WHATSAPP_APP_SECRET=' .env | cut -d= -f2-)
+P='{"entry":[{"changes":[{"value":{"statuses":[{"id":"wamid.X","status":"delivered"}]}}]}]}'
+SIG=$(printf '%s' "$P" | openssl dgst -sha256 -hmac "$SEC" -r | cut -d' ' -f1)
+curl -X POST -H "X-Hub-Signature-256: sha256=$SIG" --data-binary "$P" https://englishteacherbot.duckdns.org/webhook/whatsapp   # → 200
 ```
 
-**Se o WhatsApp desconectar** (`state: "close"`): abra o manager pelo túnel, entre na instância `english-teacher`, clique em *Get QR Code* e escaneie **na hora** (cada QR dura cerca de 40s, e depois de uns 8 a Evolution faz logout).
+**Acessar o pgAdmin do seu computador** (a porta não está aberta na internet):
+```bash
+ssh -L 5050:localhost:5050 root@88.99.186.23
+# depois abra http://localhost:5050
+```
 
-**Webhook:** deve estar em `http://english-bot:8000/webhook/messages`. **Não rode o `setup_webhook.py`**, porque ele troca o webhook para a URL do ngrok.
+**Se o token expirar** (erros `401` / `code 190` no log do bot): gere um token novo (de preferência um token **permanente** de usuário de sistema no Business Manager), troque `WHATSAPP_TOKEN` no `.env` e rode `docker compose up -d --force-recreate bot`.
 
 **Comandos do aluno no WhatsApp:** `/reset`, `/reiniciar` ou `/novo` recomeçam o cadastro.
 
@@ -291,49 +348,54 @@ ssh -L 8080:localhost:8080 -L 5050:localhost:5050 root@88.99.186.23
 
 ## 10. Segurança: estado atual
 
-Ajustes feitos em 09/12/2026, depois de encontrar varredura vinda da internet e credenciais vazadas:
-
-- ✅ Todas as portas (8000, 8080, 5432, 5050) publicadas só em `127.0.0.1`. Atenção: o Docker ignora o UFW, então o que protege as portas é o bind em `127.0.0.1`, não o firewall.
-- ✅ Webhook trocado para a rede interna (`english-bot:8000`).
-- ✅ Senha do Postgres, chave da Evolution e senha do pgAdmin trocadas por valores aleatórios.
-- ✅ Chave da OpenAI substituída. A anterior foi revogada porque vazou no GitHub, no arquivo `.env.save` do commit `83499e2`.
-- ✅ Remote do GitHub (que tinha um token embutido na URL) removido.
+- ✅ **Só o webhook é público.** O Caddy expõe as portas 80 e 443 e encaminha apenas `/webhook/whatsapp*`. Todo o resto responde 404. Bot, Postgres e pgAdmin continuam presos em `127.0.0.1` (lembrete: o Docker ignora o UFW, então o que protege as portas é o bind em `127.0.0.1`).
+- ✅ **HTTPS automático** com Let's Encrypt (Caddy). HTTP redireciona para HTTPS.
+- ✅ **Assinatura obrigatória:** todo POST é validado com HMAC-SHA256 do corpo bruto + `WHATSAPP_APP_SECRET` (`hmac.compare_digest`). Sem assinatura válida, 403.
+- ✅ **Verify token** aleatório de 256 bits, comparado em tempo constante.
+- ✅ **Segredos** (`WHATSAPP_TOKEN`, `WHATSAPP_APP_SECRET`) só no `.env` (permissão 600, ignorado pelo git **e** pelo build da imagem). Nunca vão para o log.
+- ✅ Senha padrão fixa removida do `config.py`. `DATABASE_URL` agora é obrigatória.
+- ✅ Evolution API desligada: não existe mais sessão de WhatsApp não oficial nem manager na porta 8080.
+- ✅ Ajustes anteriores (09/12/2026): senhas e chaves trocadas, chave da OpenAI revogada depois de vazar no commit `83499e2`, remote do GitHub com token removido.
 
 **Pendências:**
 - 🔲 Gerar **outra** chave da OpenAI, porque a atual foi colada em um chat.
+- 🔲 O `WHATSAPP_TOKEN` e o `WHATSAPP_APP_SECRET` também foram colados em um chat. Considere gerar um token permanente novo (usuário de sistema) e redefinir o App Secret no painel, depois atualizar o `.env`.
 - 🔲 Ao criar o novo repositório: deixá-lo **privado**, conectar por SSH ou `gh auth`, e considerar limpar o commit `83499e2` do histórico.
-- 🔲 O webhook não exige autenticação. Hoje isso não é problema porque a porta 8000 não está exposta, mas é algo a lembrar se ela for aberta algum dia.
 - 🔲 SSH: o root só entra com chave (ok), mas `PasswordAuthentication yes` vale para os outros usuários.
+- 🔲 Apagar `.env.evolution`, o volume `evolution_evolution_instances` e as tabelas PascalCase da Evolution quando a migração estiver consolidada (não foi feito, de propósito).
 
 ---
 
 ## 11. Problemas conhecidos e melhorias sugeridas
 
-Encontrados na leitura do código. Nenhum deles impede o bot de funcionar hoje.
-
-| # | Onde | Problema | Impacto |
+| # | Onde | Problema | Status |
 |---|---|---|---|
-| 1 | `webhook.py` (texto e áudio) | A mensagem do aluno é salva no banco **antes** de montar o histórico, e o `chat_response` a acrescenta de novo, então o GPT recebe a última mensagem **duplicada** | Gasta mais tokens e pode deixar respostas estranhas |
-| 2 | `repository.get_active_conversation` + `_handle_new` | Depois de 60 min sem mensagens, a próxima mensagem **refaz todo o cadastro** (nome, nível, tema), mesmo para um aluno já conhecido | Experiência repetitiva |
-| 3 | `Dockerfile` | O **`ffmpeg` não está instalado** na imagem, então a conversão sempre falha e o `.ogg` original vai para o Whisper | Funciona (o Whisper aceita ogg), mas gera um aviso a cada áudio |
-| 4 | `openai_service.transcribe_audio` | `subprocess.run` é síncrono e **trava o event loop** por até 30s | Outras mensagens esperam |
-| 5 | `server.py` `/health` | Responde `"database":"connected"` **fixo**, sem testar o banco | O healthcheck não detecta queda do banco |
-| 6 | `audio_cache/` | Arquivos gerados **nunca são apagados** (hoje são 127 arquivos, 13 MB) | O disco cresce sem limite |
-| 7 | `webhook.py` | Todo o processamento (GPT, Whisper, TTS, imagem) acontece **dentro da requisição** do webhook | Áudios longos podem estourar o timeout da Evolution, que pode reenviar o evento |
-| 8 | `openai_service.correct_text` | Não usa `response_format={"type":"json_object"}`, e o fallback tem dicas em inglês, embora o prompt peça português | O JSON pode falhar com mais frequência |
-| 9 | `helpers.setup_logging` / `main.py` | Os logs de acesso estão desligados (`uvicorn.access` em WARNING) e o `bot.log` fica dentro do container, sendo perdido a cada recriação | Fica difícil investigar incidentes |
-| 10 | `config.py` | O `database_url` padrão tem uma senha fixa no código (`SenhaForte123`) | Só é usado se faltar no `.env`, mas é melhor remover |
-| 11 | `server.py` | CORS `allow_origins=["*"]` com `allow_credentials=True` | Desnecessário, já que não há painel web |
-| 12 | Versões | O banner mostra v1.0.0 e o FastAPI mostra v2.0.0 | Cosmético |
-| 13 | Código morto | `session_manager.py`, `Session`/`ChatMessage` em `session.py`, `setup_webhook.py`, tabelas de lições | Confusão para quem lê o código |
-| 14 | `evolution_api` | A imagem usa a tag `:latest`, então uma atualização pode quebrar algo sem aviso | Fixar uma versão (hoje roda a 2.3.7) |
+| 1 | `webhook.py` / `openai_service.chat_response` | A mensagem do aluno ia **duplicada** para o GPT (salva no banco antes do histórico e acrescentada de novo) | ✅ **Resolvido**: `chat_response(session_data)` usa só o histórico do banco |
+| 2 | `repository.get_active_conversation` + `_handle_new` | Depois de 60 min sem mensagens, a próxima mensagem **refaz todo o cadastro** (nome, nível, tema), mesmo para um aluno já conhecido | 🔲 Aberto |
+| 3 | `Dockerfile` | O `ffmpeg` não estava instalado na imagem | ✅ **Resolvido** |
+| 4 | `openai_service.transcribe_audio` | `subprocess.run` síncrono travava o event loop | ✅ **Resolvido** (`asyncio.create_subprocess_exec`) |
+| 5 | `server.py` `/health` | Respondia `"connected"` fixo | ✅ **Resolvido** (`SELECT 1` real, 503 se falhar) |
+| 6 | `audio_cache/` | Arquivos gerados **nunca são apagados** | 🔲 Aberto |
+| 7 | `webhook.py` | Processamento dentro da requisição do webhook | ✅ **Resolvido** (200 imediato + background + dedup por wamid) |
+| 8 | `openai_service.correct_text` | Não usa `response_format={"type":"json_object"}`, e o fallback tem dicas em inglês | 🔲 Aberto |
+| 9 | `helpers.setup_logging` / `main.py` | Logs de acesso desligados e `bot.log` perdido a cada recriação do container | 🔲 Aberto (use `docker compose logs`) |
+| 10 | `config.py` | Senha fixa no `database_url` padrão | ✅ **Resolvido** |
+| 11 | `server.py` | CORS `allow_origins=["*"]` com `allow_credentials=True` | 🔲 Aberto (o Caddy já não expõe nada além do webhook) |
+| 12 | Versões | O banner mostra v1.0.0 e o FastAPI mostra v2.0.0 | 🔲 Aberto (cosmético) |
+| 13 | Código morto | `session_manager.py`, `Session`/`ChatMessage`, `setup_webhook.py` | ✅ **Resolvido** (as tabelas de lições continuam, para o currículo futuro) |
+| 14 | `evolution_api` | Imagem `:latest` | ✅ N/A (serviço removido) |
 
-**Não há testes automatizados, linter nem CI.** A forma de validar mudanças é subir a stack e conversar com o bot.
+Limitações novas, conscientes:
+- A deduplicação e as tasks em background ficam **em memória**: se o container reiniciar no meio de um processamento, aquela mensagem se perde (a Meta já recebeu 200 e não reenvia). Isso é aceitável com 1 worker.
+- O "digitando…" da Meta some depois de ~25s ou quando sai a resposta. Áudios longos podem ficar um tempo sem indicador.
+- O `README.md` ainda descreve o setup antigo (Evolution + ngrok). Vale reescrever.
+
+**Não há testes automatizados, linter nem CI.** Para validar mudanças, suba a stack, rode os testes de `curl` da seção 9 e converse com o bot.
 
 ---
 
-## 12. Mudanças locais ainda não commitadas
+## 12. Histórico da migração para a Cloud API (09/12/2026)
 
-- `app/services/image_service.py`: ajustes na imagem de feedback (cerca de 150 linhas alteradas, feitas antes desta sessão).
-- `docker-compose.yml`: portas presas em `127.0.0.1`.
-- `DOCUMENTACAO.md` e `CLAUDE.md`: arquivos novos.
+- Commit `f2bbe34` na `main` com o estado anterior (ajustes da imagem, portas em `127.0.0.1`, docs). Branch `cloud-api` criada a partir dele.
+- `.env`: entraram as variáveis `WHATSAPP_*` e `PUBLIC_DOMAIN`. Saíram as da Evolution e o `NGROK_URL`. Backup do `.env` anterior em `.env.bak-pre-cloudapi`.
+- Testes feitos depois do deploy: verificação GET → `123`; token errado → 403; POST sem assinatura ou com assinatura errada → 403; POST assinado → 200 (com `statuses` e com `reaction`, e o reenvio do mesmo wamid foi deduplicado); rota qualquer → 404; `http://` → 308 para `https://`; `/health` local → `connected`. Pela Graph API: token válido (`GET /{phone_id}` → `platform_type: CLOUD_API`), upload de mídia ok, TTS gerado em ogg/opus.

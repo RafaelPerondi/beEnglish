@@ -9,10 +9,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.routes.webhook import router as webhook_router
 from app.services import whatsapp_service
-from app.database.connection import init_db, close_db  # ← NOVO
+from app.database.connection import init_db, close_db, get_db
 
 logger = logging.getLogger(__name__)
 
@@ -22,15 +24,14 @@ async def lifespan(app: FastAPI):
     """Gerencia startup e shutdown da aplicação."""
     logger.info("🚀 English Teacher Bot iniciando...")
 
-    # Inicializa conexão com o banco  ← NOVO
     await init_db()
     logger.info("🗄️  Banco de dados conectado")
 
-    logger.info("📡 Webhook pronto em /webhook/messages")
+    logger.info("📡 Webhook pronto em /webhook/whatsapp (WhatsApp Cloud API)")
     yield
     logger.info("🛑 Encerrando bot...")
     await whatsapp_service.close()
-    await close_db()  # ← NOVO
+    await close_db()
     logger.info("✅ Bot encerrado com sucesso.")
 
 
@@ -52,24 +53,21 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Rotas
     app.include_router(webhook_router)
 
-    # Health check  ← ATUALIZADO (sem session_manager)
     @app.get("/health")
     async def health():
-        return {
-            "status": "online",
-            "database": "connected",
-        }
+        """Faz um SELECT 1 real no banco; responde 503 se o banco não responder."""
+        try:
+            async with get_db() as db:
+                await db.execute(text("SELECT 1"))
+        except Exception as e:
+            logger.error("Health check: banco indisponível: %s", e)
+            return JSONResponse({"status": "degraded", "database": "unavailable"}, status_code=503)
+        return {"status": "online", "database": "connected"}
 
-    # Info
     @app.get("/")
     async def root():
-        return {
-            "name": "English Teacher Bot",
-            "version": "2.0.0",
-            "docs": "/docs",
-        }
+        return {"name": "English Teacher Bot", "version": "2.0.0", "docs": "/docs"}
 
     return app

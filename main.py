@@ -23,10 +23,10 @@ app = create_app()
 
 def _banner() -> None:
     logger.info("─" * 60)
-    logger.info("English Teacher Bot v1.0.0")
+    logger.info("English Teacher Bot v1.0.0 (WhatsApp Cloud API)")
     logger.info("Listening on %s:%d", settings.server_host, settings.server_port)
     logger.info("Docs:    http://%s:%d/docs", settings.server_host, settings.server_port)
-    logger.info("Webhook: /webhook/messages")
+    logger.info("Webhook: /webhook/whatsapp")
     logger.info("─" * 60)
 
 

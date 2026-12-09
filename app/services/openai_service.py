@@ -1,12 +1,11 @@
 """
 Serviço de integração com a OpenAI.
 Responsável por: chat (GPT), transcrição (Whisper) e geração de áudio (TTS).
-
-v2.0 — Aceita session_data (dict) em vez do objeto Session.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -181,18 +180,16 @@ Keep it to 2-3 sentences. Be friendly and enthusiastic."""
 # Chat (GPT)
 # ─────────────────────────────────────────────
 
-async def chat_response(session_data: dict, user_message: str) -> str:
+async def chat_response(session_data: dict) -> str:
     """
     Gera resposta de conversa do professor.
     session_data contém: name, level, topic, chat_history (lista de dicts).
+    O chat_history vem do banco e já termina com a mensagem do aluno,
+    por isso ela não é acrescentada de novo aqui.
     """
-    system_prompt = _build_system_prompt(session_data)
-    chat_history = session_data.get("chat_history", [])
-
     messages = [
-        {"role": "system", "content": system_prompt},
-        *chat_history,
-        {"role": "user", "content": user_message},
+        {"role": "system", "content": _build_system_prompt(session_data)},
+        *session_data.get("chat_history", []),
     ]
 
     response = await client.chat.completions.create(
@@ -202,10 +199,7 @@ async def chat_response(session_data: dict, user_message: str) -> str:
         max_tokens=300,
     )
 
-    reply = response.choices[0].message.content.strip()
-
-    # NÃO salva no histórico aqui — o webhook faz isso via banco
-    return reply
+    return response.choices[0].message.content.strip()
 
 
 async def generate_first_message(session_data: dict) -> str:
@@ -260,20 +254,35 @@ async def correct_text(student_text: str) -> dict:
 # Transcrição (Whisper)
 # ─────────────────────────────────────────────
 
+async def _ffmpeg_to_mp3(src: Path, dest: Path) -> bool:
+    """Converte para mp3 16kHz mono sem travar o event loop. Devolve False se falhar."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+            "-ar", "16000", "-ac", "1", str(dest),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except (OSError, asyncio.TimeoutError) as e:
+        logger.warning("ffmpeg não rodou, usando o arquivo original: %s", e)
+        if proc and proc.returncode is None:
+            proc.kill()
+        return False
+    if proc.returncode != 0:
+        logger.warning("ffmpeg falhou (%s), usando o original: %s", proc.returncode, stderr.decode()[-300:])
+        return False
+    return True
+
+
 async def transcribe_audio(audio_path: Path) -> str:
     """Transcreve um arquivo de áudio usando Whisper."""
     logger.info("Transcrevendo áudio: %s", audio_path)
 
-    import subprocess
     mp3_path = audio_path.with_suffix(".mp3")
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(audio_path), "-ar", "16000", "-ac", "1", str(mp3_path)],
-            capture_output=True, check=True, timeout=30,
-        )
+    if await _ffmpeg_to_mp3(audio_path, mp3_path):
         audio_path = mp3_path
-    except Exception as e:
-        logger.warning("ffmpeg falhou, tentando original: %s", e)
 
     with open(audio_path, "rb") as audio_file:
         transcription = await client.audio.transcriptions.create(
@@ -292,16 +301,16 @@ async def transcribe_audio(audio_path: Path) -> str:
 # ─────────────────────────────────────────────
 
 async def text_to_speech(text: str, filename: str) -> Path:
-    """Converte texto em áudio MP3."""
-    output_path = AUDIO_CACHE_DIR / f"{filename}.mp3"
+    """Converte texto em áudio Ogg/Opus (formato de mensagem de voz do WhatsApp)."""
+    output_path = AUDIO_CACHE_DIR / f"{filename}.ogg"
 
     response = await client.audio.speech.create(
         model="tts-1",
         voice="nova",
         input=text,
-        response_format="mp3",
+        response_format="opus",
     )
 
-    response.stream_to_file(str(output_path))
+    output_path.write_bytes(response.content)
     logger.info("Áudio gerado: %s", output_path)
     return output_path
