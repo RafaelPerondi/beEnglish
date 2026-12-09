@@ -209,6 +209,38 @@ COMMENT ON TABLE user_lessons IS 'Progresso do aluno em cada lição';
 
 
 -- ============================================================
+-- 11. TABELA: blocked_numbers (Números bloqueados por abuso)
+-- ============================================================
+-- Preenchida automaticamente pelo detector de bot em loop.
+-- blocked_until NULL = bloqueio permanente. Um bloqueio vencido
+-- continua aqui como histórico: se o número for bloqueado de novo,
+-- o novo bloqueio é permanente (reincidente).
+-- Desbloqueio manual: python scripts/unblock.py <telefone>
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS blocked_numbers (
+    phone           VARCHAR(20) PRIMARY KEY,
+    reason          TEXT NOT NULL,
+    blocked_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    blocked_until   TIMESTAMPTZ
+);
+
+COMMENT ON TABLE blocked_numbers IS 'Números ignorados por abuso (blocked_until NULL = permanente)';
+
+-- ============================================================
+-- 12. TABELA: daily_outbound (Envios bem-sucedidos por dia)
+-- ============================================================
+-- Teto global MAX_OUTBOUND_PER_DAY. O dia é o de America/Sao_Paulo.
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS daily_outbound (
+    day             DATE PRIMARY KEY,
+    count           INT NOT NULL DEFAULT 0
+);
+
+COMMENT ON TABLE daily_outbound IS 'Mensagens enviadas com sucesso por dia (teto diário global)';
+
+-- ============================================================
 -- ÍNDICES PARA PERFORMANCE
 -- ============================================================
 

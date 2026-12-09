@@ -8,12 +8,13 @@ Usam o estilo "Mapped" do SQLAlchemy 2.0 (tipagem nativa).
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -235,3 +236,26 @@ class CorrectionTip(Base):
     )
 
     correction: Mapped[Correction] = relationship(back_populates="tips")
+
+
+# ──────────────────────────────────────────
+# Proteção contra abuso
+# ──────────────────────────────────────────
+
+class BlockedNumber(Base):
+    __tablename__ = "blocked_numbers"
+
+    phone: Mapped[str] = mapped_column(String(20), primary_key=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    blocked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=datetime.utcnow, nullable=False
+    )
+    # None = bloqueio permanente
+    blocked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class DailyOutbound(Base):
+    __tablename__ = "daily_outbound"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

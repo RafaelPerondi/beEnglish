@@ -3,6 +3,10 @@ Cliente da WhatsApp Cloud API oficial da Meta (Graph API), via httpx.
 
 Todas as funções de envio devolvem True/False e nunca lançam exceção.
 Em caso de erro, o corpo da resposta da Meta é registrado no log.
+
+Todo envio cobrável (texto, botões, lista, imagem, áudio) passa pelo teto diário
+global do abuse_guard: se o teto foi atingido, o envio é barrado antes da
+chamada à Meta. mark_as_read não conta.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from pathlib import Path
 import httpx
 
 from config import settings
+from app.services import abuse_guard
 
 logger = logging.getLogger(__name__)
 
@@ -51,20 +56,40 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-async def _post_message(payload: dict, what: str) -> bool:
+async def _post_message(payload: dict, what: str, billable: bool = True) -> bool:
     """POST em /{phone_number_id}/messages. Devolve True se a Meta aceitou."""
+    if billable and not await abuse_guard.reserve_outbound():
+        logger.warning("Envio de %s para %s barrado: teto diário atingido", what, payload.get("to", "-"))
+        return False
+
     url = _graph_url(f"{settings.whatsapp_phone_number_id}/messages")
     body = {"messaging_product": "whatsapp", **payload}
     try:
         response = await _get_client().post(url, json=body, headers=_auth())
     except httpx.HTTPError as e:
         logger.error("Falha de rede ao enviar %s: %s", what, e)
-        return False
-    if response.status_code >= 400:
-        logger.error("Meta recusou %s (%s): %s", what, response.status_code, response.text)
-        return False
-    logger.info("%s enviado(a) para %s", what, payload.get("to", "-"))
-    return True
+        ok = False
+    else:
+        ok = response.status_code < 400
+        if not ok:
+            logger.error("Meta recusou %s (%s): %s", what, response.status_code, response.text)
+
+    if billable:
+        if ok:
+            await abuse_guard.commit_outbound()
+        else:
+            abuse_guard.release_outbound()
+    if ok:
+        logger.info("%s enviado(a) para %s", what, payload.get("to", "-"))
+    return ok
+
+
+async def _cap_blocks_media(to: str, what: str) -> bool:
+    """Evita subir mídia à toa quando o teto diário já foi atingido."""
+    if await abuse_guard.outbound_cap_reached():
+        logger.warning("Envio de %s para %s barrado: teto diário atingido", what, to)
+        return True
+    return False
 
 
 async def _upload_media(path: Path, mime_type: str) -> str | None:
@@ -143,6 +168,8 @@ async def send_list(
 
 
 async def send_image(to: str, path: Path, caption: str | None = None) -> bool:
+    if await _cap_blocks_media(to, "imagem"):
+        return False
     mime = mimetypes.guess_type(path.name)[0] or "image/png"
     media_id = await _upload_media(path, mime)
     if not media_id:
@@ -155,6 +182,8 @@ async def send_image(to: str, path: Path, caption: str | None = None) -> bool:
 
 async def send_audio(to: str, path: Path, voice: bool = True) -> bool:
     """Envia áudio. Com voice=True (arquivo .ogg/opus) aparece como mensagem de voz."""
+    if await _cap_blocks_media(to, "áudio"):
+        return False
     mime = "audio/ogg" if path.suffix.lower() in (".ogg", ".opus") else "audio/mpeg"
     media_id = await _upload_media(path, mime)
     if not media_id:
@@ -170,7 +199,7 @@ async def mark_as_read(message_id: str, typing: bool = True) -> bool:
     payload = {"status": "read", "message_id": message_id}
     if typing:
         payload["typing_indicator"] = {"type": "text"}
-    return await _post_message(payload, "confirmação de leitura")
+    return await _post_message(payload, "confirmação de leitura", billable=False)
 
 
 # ─────────────────────────────────────────────

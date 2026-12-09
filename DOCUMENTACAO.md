@@ -99,6 +99,11 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 | `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` | Login do pgAdmin |
 | `SERVER_HOST` / `SERVER_PORT` | `0.0.0.0` / `8000` |
 | `SESSION_TIMEOUT_MINUTES` | Opcional, padrão 60. Tempo sem mensagens até a conversa expirar |
+| `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_PER_DAY` | Opcionais, padrão 6 / 150. Mensagens processadas por número (janela deslizante de 60 s / 24 h). Ver §10.1 |
+| `LOOP_BURST_COUNT` / `LOOP_BURST_SECONDS` | Opcionais, padrão 5 / 2. N mensagens seguidas com menos de X s entre elas → bloqueio |
+| `LOOP_REPEAT_COUNT` / `LOOP_REPEAT_MINUTES` | Opcionais, padrão 4 / 10. Mesmo texto N vezes seguidas em X min → bloqueio |
+| `BLOCK_HOURS` | Opcional, padrão 24. Duração do 1º bloqueio (reincidente: permanente) |
+| `MAX_OUTBOUND_PER_DAY` | Opcional, padrão 800. Teto global de envios bem-sucedidos por dia (America/Sao_Paulo) |
 
 Removidas: `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE` e `NGROK_URL`.
 
@@ -182,6 +187,8 @@ English-App/
 ├── docker-compose.yml       # Stack: bot, postgres, pgadmin, caddy
 ├── Caddyfile                # HTTPS público: só /webhook/whatsapp*, o resto é 404
 ├── 001_schema.sql           # Schema canônico do banco do bot (aplicado manualmente)
+├── scripts/
+│   └── unblock.py           # Desbloqueio manual / listagem de números bloqueados pelo anti-spam
 ├── README.md / CLAUDE.md    # README antigo (desatualizado) / guia para o Claude Code
 ├── DOCUMENTACAO.md          # Este arquivo
 ├── assets/fonts/            # Vazio, as fontes vêm do sistema (DejaVu)
@@ -197,6 +204,7 @@ English-App/
     ├── services/
     │   ├── openai_service.py    # GPT (chat/correção/primeira msg), Whisper, TTS (opus)
     │   ├── whatsapp_service.py  # Cliente da WhatsApp Cloud API (Graph API via httpx)
+    │   ├── abuse_guard.py       # Anti-spam: bloqueio, bot em loop, limite por número, teto diário
     │   └── image_service.py     # Gera a imagem de feedback com Pillow
     ├── models/
     │   └── session.py       # Enums ConversationState e EnglishLevel
@@ -217,11 +225,11 @@ Arquivos `*.bak` e `.env.broken-*`, `.env.pre-docker-compose`, `.env.bak-*` são
   2. Percorre `entry[].changes[].value.messages[]`. `statuses` (enviado/entregue/lido) é ignorado.
   3. **Deduplicação** por `wamid`: um dict em memória guarda os ids vistos por 1h. Se a Meta reenviar o evento, ele é descartado.
   4. Cria uma `asyncio.Task` por mensagem (a referência fica num `set` até ela terminar) e responde **200** na hora.
-- `_handle_incoming`: marca como lida com "digitando…", trata `/reset`, filtra tipos não suportados e chama a máquina de estados. Se der exceção, registra o traceback e manda "😅 Ops! Algo deu errado".
+- `_handle_incoming`: primeiro passa pelo **anti-spam** (`abuse_guard.allow_incoming`, ver §10.1); se for barrado, retorna sem fazer nada (nem confirmação de leitura). Depois marca como lida com "digitando…", trata `/reset`, filtra tipos não suportados e chama a máquina de estados. Se der exceção, registra o traceback e manda "😅 Ops! Algo deu errado".
 - Telefone: o campo `from` (`wa_id`) é usado como está, tanto para salvar quanto para responder.
 - Os textos em português ficam no dicionário `MESSAGES`, e as opções em `LEVEL_BUTTONS` e `TOPICS`.
 
-**`app/services/whatsapp_service.py`**: um `httpx.AsyncClient` reutilizado (timeout 30s). Todas as funções devolvem `True`/`False`, **nunca lançam exceção** e registram no log o corpo de erro da Meta.
+**`app/services/whatsapp_service.py`**: um `httpx.AsyncClient` reutilizado (timeout 30s). Todas as funções devolvem `True`/`False`, **nunca lançam exceção** e registram no log o corpo de erro da Meta. Todo envio cobrável (texto, botões, lista, imagem, áudio) reserva uma vaga no teto diário antes de chamar a Meta; se o teto foi atingido, devolve `False` sem enviar. `mark_as_read` não conta.
 
 | Função | Endpoint | Limites aplicados (corta com "…") |
 |---|---|---|
@@ -256,6 +264,7 @@ Arquivos `*.bak` e `.env.broken-*`, `.env.pre-docker-compose`, `.env.bak-*` são
 - Mensagens: `add_message` (também atualiza o `updated_at` da conversa), `get_conversation_messages`, `messages_to_openai_format`.
 - Correções: `save_correction`, que grava a correção, os erros e as dicas.
 - Progresso: `increment_progress`, que soma sessões, mensagens, áudios e erros.
+- Anti-spam: `get_block`, `block_is_active`, `block_number` (reincidente → permanente), `unblock_number`, `get_outbound_count`, `increment_outbound` (upsert atômico).
 
 ---
 
@@ -273,6 +282,8 @@ Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferram
 | `correction_errors` | correction_id, wrong_text, right_text, rule | Erros individuais |
 | `correction_tips` | correction_id, tip_text | Dicas |
 | `learning_paths`, `lessons`, `user_lessons` | — | **Ainda não usadas**, preparadas para um currículo estruturado |
+| `blocked_numbers` | phone (PK), reason, blocked_at, blocked_until (NULL = permanente) | Números ignorados pelo anti-spam. A linha fica como histórico depois de vencer/desbloquear (§10.1) |
+| `daily_outbound` | day (PK, data de America/Sao_Paulo), count | Envios bem-sucedidos por dia, para o teto global sobreviver a restart |
 
 **Formato do telefone.** `users.phone` guarda só dígitos, no mesmo formato do `wa_id` da Cloud API (ex.: `554796962810`). Os 4 alunos vindos da Evolution já estavam assim (sem `@s.whatsapp.net`), então **não foi preciso UPDATE**. Atenção: alguns números brasileiros antigos ficam registrados no WhatsApp **sem o 9º dígito** (12 dígitos). O bot usa o `wa_id` como a Meta envia. Se um aluno antigo aparecer como aluno novo, compare o `from` do log com o `phone` salvo.
 
@@ -357,12 +368,60 @@ ssh -L 5050:localhost:5050 root@88.99.186.23
 - ✅ Evolution API desligada: não existe mais sessão de WhatsApp não oficial nem manager na porta 8080.
 - ✅ Ajustes anteriores (09/12/2026): senhas e chaves trocadas, chave da OpenAI revogada depois de vazar no commit `83499e2`, remote do GitHub com token removido.
 
+- ✅ **Anti-spam** (09/12/2026): bloqueio de bots em loop, limite por número e teto diário global de envios. Detalhes em §10.1.
+
 **Pendências:**
 - 🔲 Gerar **outra** chave da OpenAI, porque a atual foi colada em um chat.
 - 🔲 O `WHATSAPP_TOKEN` e o `WHATSAPP_APP_SECRET` também foram colados em um chat. Considere gerar um token permanente novo (usuário de sistema) e redefinir o App Secret no painel, depois atualizar o `.env`.
 - 🔲 Ao criar o novo repositório: deixá-lo **privado**, conectar por SSH ou `gh auth`, e considerar limpar o commit `83499e2` do histórico.
 - 🔲 SSH: o root só entra com chave (ok), mas `PasswordAuthentication yes` vale para os outros usuários.
 - 🔲 Apagar `.env.evolution`, o volume `evolution_evolution_instances` e as tabelas PascalCase da Evolution quando a migração estiver consolidada (não foi feito, de propósito).
+
+### 10.1 Anti-spam (`app/services/abuse_guard.py`)
+
+Mensagem recebida é grátis, mas cada resposta é cobrada pela Meta (depois de 1.000/mês) e cada mensagem processada gasta OpenAI. **Regra de ouro: quem abusa é ignorado em silêncio** — sem resposta, sem chamada à OpenAI e sem confirmação de leitura.
+
+Verificações, nesta ordem, logo depois da deduplicação por `wamid` (início de `_handle_incoming`):
+
+| # | Verificação | Regra (padrões) | O que acontece | Log |
+|---|---|---|---|---|
+| 1 | **Número bloqueado** | linha vigente em `blocked_numbers` | ignora | DEBUG |
+| 2 | **Bot em loop** | 5 mensagens seguidas com < 2 s entre elas, **ou** o mesmo texto 4× seguidas em 10 min | bloqueia por 24 h; se o número já tem histórico na tabela (2º bloqueio), **permanente** | WARNING com número e motivo |
+| 3 | **Limite por número** | 6/minuto e 150/dia (janela deslizante; só mensagens processadas contam) | ignora | WARNING uma vez por janela, não a cada mensagem |
+| 4 | **Teto diário global** | 800 envios bem-sucedidos/dia | o bot não responde nem chama a OpenAI até a meia-noite de America/Sao_Paulo. O teto também é checado a cada envio, então um turno em andamento para no meio | ERROR `TETO DIÁRIO ATINGIDO` uma única vez por dia (por processo) |
+
+Detalhes:
+- Contadores por número e o cache de bloqueio ficam **em memória** (um restart zera os contadores por número, o que é aceitável). Bloqueios e o contador global ficam no banco.
+- O bot reconsulta `blocked_numbers` a cada 60 s para números em cache, então um desbloqueio manual vale em até 1 minuto, sem restart.
+- O contador global conta texto, botões, lista, imagem e áudio aceitos pela Meta. `mark_as_read` não conta. Um envio que falha devolve a vaga. Turno de texto = 1 envio, turno de áudio = 3 (ver §5).
+- Meta e OpenAI só são chamadas depois que a mensagem passa pelas 4 verificações. Mensagens ignoradas não geram nem o log `Mensagem recebida`.
+
+**Ver bloqueados**
+```bash
+docker compose exec bot python scripts/unblock.py --list
+# ou direto no banco:
+docker exec -it postgres psql -U evo_user -d evolution -c \
+  "SELECT phone, reason, blocked_at, blocked_until FROM blocked_numbers ORDER BY blocked_at DESC;"
+# bloqueios e tetos nos logs:
+docker compose logs bot | grep -E "BLOQUEADO|mensagens/minuto|mensagens/dia|TETO DIÁRIO"
+```
+
+**Desbloquear**
+```bash
+docker compose exec bot python scripts/unblock.py 5547999990001           # mantém histórico: novo bloqueio = permanente
+docker compose exec bot python scripts/unblock.py 5547999990001 --forget  # apaga histórico: próximo bloqueio volta a ser de 24h
+```
+O telefone é o `wa_id`, como aparece no log (só dígitos).
+
+**Ver o contador de envios do dia**
+```bash
+docker exec -it postgres psql -U evo_user -d evolution -c "SELECT * FROM daily_outbound ORDER BY day DESC LIMIT 7;"
+```
+Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OUTBOUND_PER_DAY` no `.env` e recrie o container (o contador do dia é mantido).
+
+**Mudar os limites:** edite as variáveis de §4 no `.env` (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `LOOP_*`, `BLOCK_HOURS`, `MAX_OUTBOUND_PER_DAY`) e rode `docker compose up -d --force-recreate bot` (`restart` não relê o `.env`). Recriar o container zera os contadores por número em memória, mas não os bloqueios nem o contador do dia.
+
+**Como foi testado (09/12/2026):** app em processo contra um banco temporário (`english_test`, apagado depois), com POSTs assinados com o `WHATSAPP_APP_SECRET`, número fictício `0000000000xx` e Meta/OpenAI substituídas por mocks (nenhuma mensagem real enviada). Resultados: 10 mensagens em 23 s → da 7ª em diante, nenhuma chamada à Meta nem à OpenAI; 5 mensagens com 0,3 s de intervalo → bloqueio de 24 h; mesmo texto 4× → bloqueio; desbloqueio via script + nova rajada → bloqueio permanente; com `MAX_OUTBOUND_PER_DAY=2` (só por variável de ambiente do teste) o 3º envio foi barrado, o ERROR apareceu uma vez e o teto continuou valendo depois de simular um restart.
 
 ---
 
@@ -386,7 +445,7 @@ ssh -L 5050:localhost:5050 root@88.99.186.23
 | 14 | `evolution_api` | Imagem `:latest` | ✅ N/A (serviço removido) |
 
 Limitações novas, conscientes:
-- A deduplicação e as tasks em background ficam **em memória**: se o container reiniciar no meio de um processamento, aquela mensagem se perde (a Meta já recebeu 200 e não reenvia). Isso é aceitável com 1 worker.
+- A deduplicação, as tasks em background e os contadores do anti-spam por número ficam **em memória**: se o container reiniciar no meio de um processamento, aquela mensagem se perde (a Meta já recebeu 200 e não reenvia). Isso é aceitável com 1 worker.
 - O "digitando…" da Meta some depois de ~25s ou quando sai a resposta. Áudios longos podem ficar um tempo sem indicador.
 - O `README.md` ainda descreve o setup antigo (Evolution + ngrok). Vale reescrever.
 

@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import select, update, func
+from sqlalchemy import delete, select, update, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
+    BlockedNumber,
+    DailyOutbound,
     Conversation,
     Correction,
     CorrectionError,
@@ -288,3 +291,69 @@ class UserRepository:
         progress.last_practice_at = datetime.now(timezone.utc)
 
         await self.db.flush()
+
+    # ──────────────────────────────────────
+    # PROTEÇÃO CONTRA ABUSO
+    # ──────────────────────────────────────
+
+    async def get_block(self, phone: str) -> BlockedNumber | None:
+        """Linha de blocked_numbers do número (vigente ou vencida), ou None."""
+        return await self.db.get(BlockedNumber, phone)
+
+    @staticmethod
+    def block_is_active(block: BlockedNumber | None) -> bool:
+        if block is None:
+            return False
+        return block.blocked_until is None or block.blocked_until > datetime.now(timezone.utc)
+
+    async def block_number(self, phone: str, reason: str, hours: int) -> BlockedNumber:
+        """
+        Bloqueia o número por `hours` horas. Se ele já tem histórico na tabela
+        (bloqueio anterior, vencido ou desbloqueado à mão), o bloqueio é permanente.
+        """
+        now = datetime.now(timezone.utc)
+        block = await self.db.get(BlockedNumber, phone)
+        if block is None:
+            block = BlockedNumber(
+                phone=phone, reason=reason, blocked_at=now,
+                blocked_until=now + timedelta(hours=hours),
+            )
+            self.db.add(block)
+        else:
+            block.reason = f"{reason} (reincidente)"
+            block.blocked_at = now
+            block.blocked_until = None
+        await self.db.flush()
+        return block
+
+    async def unblock_number(self, phone: str, forget: bool = False) -> bool:
+        """
+        Desbloqueia. Por padrão mantém a linha como histórico (blocked_until = agora),
+        então um novo bloqueio vira permanente. forget=True apaga o histórico.
+        """
+        if forget:
+            result = await self.db.execute(delete(BlockedNumber).where(BlockedNumber.phone == phone))
+        else:
+            result = await self.db.execute(
+                update(BlockedNumber)
+                .where(BlockedNumber.phone == phone)
+                .values(blocked_until=datetime.now(timezone.utc))
+            )
+        return result.rowcount > 0
+
+    async def get_outbound_count(self, day: date) -> int:
+        row = await self.db.get(DailyOutbound, day)
+        return row.count if row else 0
+
+    async def increment_outbound(self, day: date) -> int:
+        """Soma 1 ao contador de envios do dia (upsert atômico) e devolve o novo total."""
+        stmt = (
+            pg_insert(DailyOutbound)
+            .values(day=day, count=1)
+            .on_conflict_do_update(
+                index_elements=[DailyOutbound.day],
+                set_={"count": DailyOutbound.count + 1},
+            )
+            .returning(DailyOutbound.count)
+        )
+        return (await self.db.execute(stmt)).scalar_one()

@@ -22,7 +22,7 @@ from config import settings, AUDIO_CACHE_DIR
 from app.models.session import EnglishLevel
 from app.database.connection import get_db
 from app.database.repository import UserRepository
-from app.services import openai_service, whatsapp_service, image_service
+from app.services import abuse_guard, openai_service, whatsapp_service, image_service
 from app.utils.helpers import generate_id, is_valid_level, clean_text
 
 logger = logging.getLogger(__name__)
@@ -172,7 +172,7 @@ async def receive_webhook(request: Request):
                 message_id = message.get("id", "")
                 if not message_id or _already_seen(message_id):
                     continue
-                task = asyncio.create_task(_handle_incoming(message))
+                task = asyncio.create_task(_handle_incoming(message, time.monotonic()))
                 _background_tasks.add(task)
                 task.add_done_callback(_background_tasks.discard)
 
@@ -183,15 +183,21 @@ async def receive_webhook(request: Request):
 # Processamento de uma mensagem (em background)
 # ─────────────────────────────────────────────
 
-async def _handle_incoming(message: dict) -> None:
+async def _handle_incoming(message: dict, received_at: float) -> None:
     phone = message.get("from", "")
     message_id = message.get("id", "")
     msg_type = message.get("type", "")
-    logger.info("Mensagem recebida de %s | Tipo: %s", phone, msg_type)
 
     # Reação a uma mensagem do bot: não responde (evita mensagem cobrada sem motivo)
     if msg_type == "reaction" or not phone:
         return
+
+    # Anti-spam: bloqueado, bot em loop, limite por número ou teto diário → silêncio total
+    loop_text = message.get("text", {}).get("body") if msg_type == "text" else None
+    if not await abuse_guard.allow_incoming(phone, loop_text, received_at):
+        return
+
+    logger.info("Mensagem recebida de %s | Tipo: %s", phone, msg_type)
 
     # Marca como lida e mostra "digitando…" enquanto processamos (não é cobrado)
     await whatsapp_service.mark_as_read(message_id, typing=True)

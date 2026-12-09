@@ -49,5 +49,15 @@ class Settings(BaseSettings):
     bot_language: str = "pt-BR"
     session_timeout_minutes: int = 60
 
+    # Proteção contra spam / abuso (quem abusa é ignorado em silêncio)
+    rate_limit_per_minute: int = 6      # mensagens recebidas por número por minuto
+    rate_limit_per_day: int = 150       # mensagens recebidas por número por dia
+    loop_burst_count: int = 5           # N mensagens seguidas...
+    loop_burst_seconds: float = 2.0     # ...com menos de X s entre elas → bloqueio
+    loop_repeat_count: int = 4          # mesmo texto N vezes seguidas...
+    loop_repeat_minutes: int = 10       # ...dentro de X min → bloqueio
+    block_hours: int = 24               # duração do 1º bloqueio (reincidente: permanente)
+    max_outbound_per_day: int = 800     # teto global de envios por dia (America/Sao_Paulo)
+
 
 settings = Settings()
