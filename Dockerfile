@@ -5,11 +5,12 @@
 # ───────────────────────────────────────────────────────
 FROM python:3.11-slim AS base
 
-# System deps: fonts for Pillow image rendering + libs for async postgres
+# System deps: fonts for Pillow, libpq for postgres, ffmpeg for audio conversion
 RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-dejavu-core \
         libpq5 \
         curl \
+        ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Python runtime tuning

@@ -42,3 +42,8 @@ start.bat
 Dockerfile
 docker-compose.yml
 .dockerignore
+
+# Segredos: nunca entram na imagem (o compose injeta via env_file)
+.env
+.env.*
+Caddyfile

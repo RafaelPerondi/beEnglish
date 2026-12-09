@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import select, update, func
+from sqlalchemy import delete, select, update, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
+    BlockedNumber,
+    DailyOutbound,
     Conversation,
     Correction,
     CorrectionError,
@@ -43,6 +46,7 @@ class UserRepository:
 
     def __init__(self, db: AsyncSession):
         self.db = db
+        self.created_new_user = False  # True se get_or_create_user criou o usuário nesta sessão
 
     # ──────────────────────────────────────
     # USERS
@@ -51,7 +55,7 @@ class UserRepository:
     async def get_or_create_user(self, phone: str) -> User:
         """
         Busca usuário pelo telefone.
-        Se não existir, cria um novo.
+        Se não existir, cria um novo (e marca self.created_new_user).
         """
         result = await self.db.execute(
             select(User).where(User.phone == phone)
@@ -62,6 +66,7 @@ class UserRepository:
             user = User(phone=phone)
             self.db.add(user)
             await self.db.flush()  # gera o ID sem commitar
+            self.created_new_user = True
             logger.info("Novo usuário criado: %s", phone)
 
         return user
@@ -120,7 +125,7 @@ class UserRepository:
     async def get_or_create_conversation(self, user_id: uuid.UUID) -> Conversation:
         """
         Busca conversa ativa ou cria uma nova.
-        Equivalente ao session_manager.get() anterior.
+        Ponto de entrada usado pelo webhook a cada mensagem.
         """
         conv = await self.get_active_conversation(user_id)
         if conv is None:
@@ -288,3 +293,86 @@ class UserRepository:
         progress.last_practice_at = datetime.now(timezone.utc)
 
         await self.db.flush()
+
+    # ──────────────────────────────────────
+    # PROTEÇÃO CONTRA ABUSO
+    # ──────────────────────────────────────
+
+    async def get_block(self, phone: str) -> BlockedNumber | None:
+        """Linha de blocked_numbers do número (vigente ou vencida), ou None."""
+        return await self.db.get(BlockedNumber, phone)
+
+    @staticmethod
+    def block_is_active(block: BlockedNumber | None) -> bool:
+        if block is None:
+            return False
+        return block.blocked_until is None or block.blocked_until > datetime.now(timezone.utc)
+
+    async def block_number(
+        self, phone: str, reason: str, hours: int, permanent_after: int,
+    ) -> BlockedNumber:
+        """
+        Bloqueia o número por `hours` horas e soma 1 em times_blocked (o histórico
+        fica na tabela mesmo depois de vencer ou ser desbloqueado). A partir do
+        `permanent_after`-ésimo bloqueio, o bloqueio é permanente.
+        """
+        now = datetime.now(timezone.utc)
+        block = await self.db.get(BlockedNumber, phone)
+        if block is None:
+            block = BlockedNumber(phone=phone, times_blocked=1)
+            self.db.add(block)
+        else:
+            block.times_blocked += 1
+        block.reason = reason if block.times_blocked == 1 else f"{reason} (bloqueio nº {block.times_blocked})"
+        block.blocked_at = now
+        block.blocked_until = (
+            None if block.times_blocked >= permanent_after else now + timedelta(hours=hours)
+        )
+        await self.db.flush()
+        return block
+
+    async def unblock_number(self, phone: str, forget: bool = False) -> bool:
+        """
+        Desbloqueia. Por padrão mantém a linha como histórico (blocked_until = agora),
+        então a contagem de bloqueios continua. forget=True apaga o histórico.
+        """
+        if forget:
+            result = await self.db.execute(delete(BlockedNumber).where(BlockedNumber.phone == phone))
+        else:
+            result = await self.db.execute(
+                update(BlockedNumber)
+                .where(BlockedNumber.phone == phone)
+                .values(blocked_until=datetime.now(timezone.utc))
+            )
+        return result.rowcount > 0
+
+    async def get_outbound_count(self, day: date) -> int:
+        row = await self.db.get(DailyOutbound, day)
+        return row.count if row else 0
+
+    async def increment_outbound(self, day: date) -> int:
+        """Soma 1 ao contador de envios do dia (upsert atômico) e devolve o novo total."""
+        stmt = (
+            pg_insert(DailyOutbound)
+            .values(day=day, count=1)
+            .on_conflict_do_update(
+                index_elements=[DailyOutbound.day],
+                set_={"count": DailyOutbound.count + 1},
+            )
+            .returning(DailyOutbound.count)
+        )
+        return (await self.db.execute(stmt)).scalar_one()
+
+    async def claim_cap_alert(self, day: date) -> bool:
+        """Marca que o alerta do teto do dia foi enviado. True só na primeira vez (atômico)."""
+        stmt = (
+            pg_insert(DailyOutbound)
+            .values(day=day, count=0, alert_sent=True)
+            .on_conflict_do_update(
+                index_elements=[DailyOutbound.day],
+                set_={"alert_sent": True},
+                where=DailyOutbound.alert_sent.is_(False),
+            )
+            .returning(DailyOutbound.day)
+        )
+        return (await self.db.execute(stmt)).first() is not None
