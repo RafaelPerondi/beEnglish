@@ -18,6 +18,8 @@ import logging
 import re
 import uuid
 
+from sqlalchemy.exc import StatementError
+
 from app.database.connection import get_db
 from app.database.repository import UserRepository
 from app.services import openai_service
@@ -82,7 +84,14 @@ async def extract_memory(user_id: uuid.UUID, conversation_ids: list[uuid.UUID]) 
     """
     Atualiza os fatos do aluno com base nas conversas dadas (já encerradas).
     Nunca levanta exceção: qualquer falha mantém os fatos antigos e vai para o log.
+    Depois de cada extração loga quantos fatos o aluno tem (nunca o conteúdo).
     """
+    if await _extract(user_id, conversation_ids):
+        await _log_fact_count(user_id)
+
+
+async def _extract(user_id: uuid.UUID, conversation_ids: list[uuid.UUID]) -> bool:
+    """Faz a extração. Devolve False só quando não havia o que extrair (sem chamada à OpenAI)."""
     try:
         # 1) Leitura (sem lock): fatos atuais e mensagens
         async with get_db() as db:
@@ -91,7 +100,7 @@ async def extract_memory(user_id: uuid.UUID, conversation_ids: list[uuid.UUID]) 
             messages = await repo.get_messages_for_memory(conversation_ids)
 
         if not any(m.role == "user" for m in messages):
-            return  # só cadastro ou conversa vazia: nada a aprender, sem chamada à OpenAI
+            return False  # só cadastro ou conversa vazia: nada a aprender, sem chamada à OpenAI
 
         # 2) GPT (fora de transação, para não prender conexão nem lock)
         raw = await openai_service.update_student_facts(
@@ -99,14 +108,15 @@ async def extract_memory(user_id: uuid.UUID, conversation_ids: list[uuid.UUID]) 
         )
         if raw is None:
             logger.warning("Memória de user_id=%s: resposta inválida, fatos mantidos", user_id)
-            return
+            return True
         facts = clean_facts(raw, settings.memory_max_facts)
         if not facts and before:
             # Esvaziar tudo de uma vez quase sempre é falha do modelo, não fatos desatualizados
             logger.warning("Memória de user_id=%s: GPT devolveu lista vazia, fatos mantidos", user_id)
-            return
+            return True
         if facts == before:
-            return
+            logger.info("Memória de user_id=%s: sem fatos novos", user_id)
+            return True
 
         # 3) Escrita numa transação, com a linha do aluno travada. Se a memória mudou
         #    enquanto o GPT pensava (ex.: /esquecer), descarta: não ressuscita o que foi apagado.
@@ -115,11 +125,24 @@ async def extract_memory(user_id: uuid.UUID, conversation_ids: list[uuid.UUID]) 
             await repo.lock_user(user_id)
             if await repo.get_facts(user_id) != before:
                 logger.info("Memória de user_id=%s mudou durante a extração; descartada", user_id)
-                return
+                return True
             await repo.replace_facts(user_id, facts)
-        logger.info("🧠 Memória de user_id=%s atualizada: %d fato(s)", user_id, len(facts))
+        logger.info("🧠 Memória de user_id=%s atualizada", user_id)
     except Exception as e:
-        logger.error("Memória de user_id=%s: extração falhou, fatos mantidos: %s", user_id, e)
+        # Erro de banco traz os parâmetros do SQL (os fatos) na mensagem: loga só o tipo
+        detail = type(e).__name__ if isinstance(e, StatementError) else str(e)
+        logger.error("Memória de user_id=%s: extração falhou, fatos mantidos: %s", user_id, detail)
+    return True
+
+
+async def _log_fact_count(user_id: uuid.UUID) -> None:
+    """Conta no banco (vale para todos os desfechos, inclusive falha e descarte)."""
+    try:
+        async with get_db() as db:
+            total = await UserRepository(db).count_facts(user_id)
+        logger.info("Memória de user_id=%s: aluno tem %d fato(s)", user_id, total)
+    except Exception as e:
+        logger.warning("Memória de user_id=%s: não consegui contar os fatos: %s", user_id, e)
 
 
 def schedule_extraction(user_id: uuid.UUID, conversation_ids: list[uuid.UUID]) -> None:

@@ -20,7 +20,7 @@ import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -326,6 +326,12 @@ class UserRepository:
             .order_by(StudentMemory.created_at, StudentMemory.id)
         )
         return list(result.scalars().all())
+
+    async def count_facts(self, user_id: uuid.UUID) -> int:
+        result = await self.db.execute(
+            select(func.count()).select_from(StudentMemory).where(StudentMemory.user_id == user_id)
+        )
+        return result.scalar_one()
 
     async def replace_facts(self, user_id: uuid.UUID, facts: list[str]) -> None:
         """Troca a lista inteira de fatos do aluno (na transação da sessão)."""

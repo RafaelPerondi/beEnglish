@@ -333,10 +333,10 @@ async def update_student_facts(
     try:
         facts = json.loads(raw).get("facts")
     except (ValueError, AttributeError):
-        logger.error("Memória: JSON inválido do GPT: %s", raw[:300])
+        logger.error("Memória: JSON inválido do GPT (%d caracteres; conteúdo omitido)", len(raw))
         return None
     if not isinstance(facts, list):
-        logger.error("Memória: resposta sem lista 'facts': %s", raw[:300])
+        logger.error("Memória: resposta sem lista 'facts' (%d caracteres; conteúdo omitido)", len(raw))
         return None
     return facts
 
