@@ -17,7 +17,7 @@ services:
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 8000
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"   # só local; Evolution acessa via rede interna
     volumes:
       - ./audio_cache:/app/audio_cache
       - ./assets:/app/assets:ro
@@ -40,7 +40,7 @@ services:
     volumes:
       - evolution_postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"   # nunca expor Postgres na internet
     networks:
       - evolution_default
     healthcheck:
@@ -58,7 +58,7 @@ services:
     volumes:
       - evolution_evolution_instances:/evolution/instances
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"   # manager via túnel SSH
     depends_on:
       postgres:
         condition: service_healthy
@@ -73,7 +73,7 @@ services:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
     ports:
-      - "5050:80"
+      - "127.0.0.1:5050:80"     # pgAdmin via túnel SSH
     networks:
       - evolution_default
     depends_on:

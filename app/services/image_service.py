@@ -161,18 +161,47 @@ def _clean(w: str) -> str:
     return re.sub(r"[^a-zA-Z0-9']", "", w).lower()
 
 
-def _hl_set(errors: list, key: str) -> set:
-    r = set()
+def _hl_phrases(errors: list, key: str) -> list[list[str]]:
+    """Retorna lista de frases (cada uma como lista de tokens limpos).
+
+    Cada erro vira UMA frase (sequência contígua de palavras). O matching
+    no render busca a sequência exata no texto, evitando falsos-positivos
+    como destacar "went" sozinho quando o erro era "has went".
+    """
+    phrases = []
     for e in errors:
         v = e.get(key, "")
         if not v:
             continue
-        r.add(_clean(v))
-        for w in v.split():
-            c = _clean(w)
-            if c and len(c) > 1:
-                r.add(c)
-    return r
+        tokens = [_clean(w) for w in v.split() if _clean(w)]
+        if tokens:
+            phrases.append(tokens)
+    # Ordena por tamanho decrescente — frases longas têm prioridade no match
+    phrases.sort(key=len, reverse=True)
+    return phrases
+
+
+def _build_hl_mask(text: str, phrases: list[list[str]]) -> list[bool]:
+    """Retorna máscara booleana indicando quais palavras do texto são highlight.
+
+    Faz matching de span: a frase ["has", "went"] só marca posições i,i+1
+    se ambas casarem em sequência. Cada posição é consumida no máximo uma vez.
+    """
+    words = text.split()
+    cleaned = [_clean(w) for w in words]
+    mask = [False] * len(words)
+
+    for phrase in phrases:
+        plen = len(phrase)
+        if plen == 0:
+            continue
+        for i in range(len(cleaned) - plen + 1):
+            if any(mask[i:i + plen]):
+                continue  # já consumido por outro highlight
+            if cleaned[i:i + plen] == phrase:
+                for j in range(plen):
+                    mask[i + j] = True
+    return mask
 
 
 def _tw(text: str, font) -> int:
@@ -346,14 +375,21 @@ def _ring(
 def _dot_aligned(draw, x: int, y_text: int, font, color,
                  diameter: int = 14, gap: int = 12) -> int:
     """
-    Dot centralizado verticalmente com a cap-height do texto.
+    Dot centralizado vertical e horizontalmente com a cap-height do texto.
 
-    Usa getbbox("H") pra medir apenas a altura da maiúscula (sem descender),
-    dando um alinhamento ótico mais preciso do que "Hx".
+    Usa anchor implícito: o centro da bolinha alinha-se exatamente com
+    o centro óptico da letra maiúscula (cap-height middle). Diâmetro par
+    garante que não há offset sub-pixel.
     """
+    # diâmetro par evita bias de 1px ao usar // 2
+    if diameter % 2:
+        diameter += 1
     bb = font.getbbox("H")
-    glyph_mid_y = y_text + (bb[1] + bb[3]) // 2
-    r = diameter // 2
+    cap_top = y_text + bb[1]
+    cap_bot = y_text + bb[3]
+    glyph_mid_y = (cap_top + cap_bot) / 2  # float pra precisão
+    r = diameter / 2
+    # bbox da elipse usando floats convertidos no fim (Pillow aceita float)
     draw.ellipse(
         (x, glyph_mid_y - r, x + diameter, glyph_mid_y + r),
         fill=color,
@@ -365,28 +401,32 @@ def _dot_aligned(draw, x: int, y_text: int, font, color,
 # Text with highlights
 # ─────────────────────────────────────────────
 
-def _render_hl(draw, sx, sy, text, hl_set, f, fb, hlc, hltc, mx, lh, sp, bh):
+def _render_hl(draw, sx, sy, text, hl_mask, f, fb, hlc, hltc, mx, lh, sp, bh):
     """
     Renderiza texto com highlights "pill" centralizados opticamente.
 
+    `hl_mask` é uma lista[bool] paralela a text.split(): True marca
+    palavras que devem receber o highlight (gerada por _build_hl_mask).
+    Se hl_mask for vazia ou None, renderiza tudo sem highlight.
+
     Garantias:
     - Pills centradas verticalmente na cap-height (sem vão inferior).
-    - Palavras maiores que a largura disponível são truncadas com "…"
-      (evita vazamento pra fora do card).
+    - Palavras maiores que a largura disponível são truncadas com "…".
     """
     bb_cap = fb.getbbox("Hg")
     cap_top, cap_bot = bb_cap[1], bb_cap[3]
     visual_h = cap_bot - cap_top
-    max_word_w = mx - sx  # largura útil numa linha vazia
+    max_word_w = mx - sx
 
     words = text.split()
+    if not hl_mask:
+        hl_mask = [False] * len(words)
+
     cx, cy = sx, sy
-    for w in words:
-        cl = _clean(w)
-        is_hl = cl in hl_set and len(cl) > 0
+    for idx, w in enumerate(words):
+        is_hl = idx < len(hl_mask) and hl_mask[idx]
         font_w = fb if is_hl else f
 
-        # Se palavra sozinha não cabe nem numa linha inteira, trunca
         reserved = HL_PAD_X * 2 + 4 if is_hl else 0
         if _tw(w, font_w) + reserved > max_word_w:
             w = _truncate(w, font_w, max_word_w - reserved)
@@ -414,19 +454,14 @@ def _render_hl(draw, sx, sy, text, hl_set, f, fb, hlc, hltc, mx, lh, sp, bh):
     return cy + lh
 
 
-def _measure_hl(text, hl_set, f, fb, sx, mx, lh, sp):
-    """Measure wrapped height for highlighted text.
-
-    IMPORTANT: highlighted words use bold font (`fb`), which is wider than
-    regular (`f`). Using `f` for measurement underestimates width and causes
-    card under-sizing — resulting in text overflow at render time. This
-    function mirrors `_render_hl`'s font selection exactly.
-    """
+def _measure_hl(text, hl_mask, f, fb, sx, mx, lh, sp):
+    """Measure wrapped height — espelha _render_hl em seleção de fonte."""
     words = text.split()
+    if not hl_mask:
+        hl_mask = [False] * len(words)
     cx, cy = sx, 0
-    for w in words:
-        cl = _clean(w)
-        is_hl = cl in hl_set and len(cl) > 0
+    for idx, w in enumerate(words):
+        is_hl = idx < len(hl_mask) and hl_mask[idx]
         font_w = fb if is_hl else f
         ww = _tw(w, font_w)
         if is_hl:
@@ -510,16 +545,20 @@ def _draw_det(draw, x, y, errors, fl, fd, fdb, mx=None):
                 right = _truncate(right, fdb, total_available - _tw(wrong, fd))
 
         ww = _tw(wrong, fd)
-        ty = y + (nr * 2 - _th(fd)) // 2
+        # Centro óptico da linha = meio da cap-height da palavra "wrong"
+        cap_bb = fd.getbbox("Hx")
+        cap_h = cap_bb[3] - cap_bb[1]
+        ty = y + (nr * 2 - cap_h) // 2 - cap_bb[1]
 
         if wrong:
             draw.text((tx, ty), wrong, font=fd, fill=TEXT_MUTED)
-            sy = ty + _th(fd) // 2
+            # strikethrough no centro vertical da cap-height
+            sy = ty + cap_bb[1] + cap_h // 2
             draw.line([(tx, sy), (tx + ww, sy)], fill=TEXT_MUTED, width=2)
 
-        # Seta
+        # Seta — alinhada ao centro óptico do texto (mesmo sy da linha)
         ax = tx + ww + (18 if wrong else 0)
-        ay = ty + _th(fd) // 2
+        ay = ty + cap_bb[1] + cap_h // 2
         al = 28
         draw.line([(ax, ay), (ax + al, ay)], fill=ARROW_CLR, width=3)
         draw.polygon(
@@ -527,7 +566,7 @@ def _draw_det(draw, x, y, errors, fl, fd, fdb, mx=None):
             fill=ARROW_CLR,
         )
 
-        # Correção
+        # Correção — mesma baseline da palavra "wrong"
         draw.text((ax + al + 16, ty), right, font=fdb, fill=ACCENT_GREEN)
         y += nr * 2 + _DET_GAP
 
@@ -625,8 +664,11 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
 
     score = _compute_score(original, errors)
 
-    ws = _hl_set(errors, "wrong")
-    rs = _hl_set(errors, "right")
+    # Frases de highlight (sequências exatas) e máscaras posicionais
+    ws_phrases = _hl_phrases(errors, "wrong")
+    rs_phrases = _hl_phrases(errors, "right")
+    ws_mask = _build_hl_mask(original, ws_phrases) if errors else []
+    rs_mask = _build_hl_mask(corrected, rs_phrases) if errors else []
 
     # Layout
     cx0 = PAD
@@ -640,17 +682,19 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
 
     sec_hdr = _th(f_sec) + 20
 
-    # Medir cards
-    t1h = _measure_hl(original, ws, f_body, f_body_b, tsx, tmx, lh, sp)
+    # Cards 1 e 2 (pronúncia + versão corrigida) aparecem SEMPRE.
+    # Card 3 (Detalhes) só quando há erros de fato.
+    t1h = _measure_hl(original, ws_mask, f_body, f_body_b, tsx, tmx, lh, sp)
     c1h = CARD_PAD + sec_hdr + t1h + CARD_PAD
 
-    t2h = _measure_hl(corrected, rs, f_body, f_body_b, tsx, tmx, lh, sp)
+    t2h = _measure_hl(corrected, rs_mask, f_body, f_body_b, tsx, tmx, lh, sp)
     c2h = CARD_PAD + sec_hdr + t2h + CARD_PAD
 
-    c3h = 0
     if errors:
         di = _meas_det(errors, f_sec, f_det)
         c3h = CARD_PAD + di + CARD_PAD
+    else:
+        c3h = 0
 
     # Score area
     ring_r = 108
@@ -658,6 +702,7 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
 
     gap = 24
 
+    # Altura total: cards 1+2 sempre, card 3 só com erros
     total_h = (
         PAD + 24
         + score_area
@@ -692,14 +737,13 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
     draw.text((tx + 42, y + 12), tag, font=f_tag, fill=ACCENT_PURPLE_SOFT)
     y += tph + 36
 
-    # ── Score ring (mais centralizado à esquerda) ──
+    # ── Score ring (sempre à esquerda, info ao lado) ──
     ring_thick = 18
-    rcx = PAD + 40 + ring_r  # mais à esquerda e centralizado
+    rcx = PAD + 40 + ring_r
     rcy = y + ring_r + 8
 
     draw = _ring(img, rcx, rcy, ring_r, ring_thick, score, f_score, bg_mid, img_h)
 
-    # Info ao lado do ring
     ix = rcx + ring_r + 52
     iy = rcy - 44
 
@@ -719,37 +763,36 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
 
     y = rcy + ring_r + 48
 
-    # ── Card 1: O que você disse ──
+    # ── Card 1: O que você disse (sempre) ──
     draw = _glass(img, cx0, y, cx1, y + c1h)
     cy = y + CARD_PAD
-    tx_txt = _dot_aligned(draw, tsx, cy, f_sec, DOT_RED)
+    tx_txt = _dot_aligned(draw, tsx, cy, f_sec, DOT_RED if errors else DOT_GREEN)
     draw.text((tx_txt, cy), "O que você disse", font=f_sec, fill=TEXT_DARK)
     cy += sec_hdr
-    _render_hl(draw, tsx, cy, original, ws, f_body, f_body_b,
+    _render_hl(draw, tsx, cy, original, ws_mask, f_body, f_body_b,
                HIGHLIGHT_YELLOW, TEXT_DARK, tmx, lh, sp, bh)
     y += c1h + gap
 
-    # ── Card 2: Versão corrigida ──
+    # ── Card 2: Versão corrigida (sempre) ──
     draw = _glass(img, cx0, y, cx1, y + c2h)
     cy = y + CARD_PAD
     tx_txt = _dot_aligned(draw, tsx, cy, f_sec, DOT_GREEN)
     draw.text((tx_txt, cy), "Versão corrigida", font=f_sec, fill=TEXT_DARK)
     cy += sec_hdr
-    _render_hl(draw, tsx, cy, corrected, rs, f_body, f_body_b,
+    _render_hl(draw, tsx, cy, corrected, rs_mask, f_body, f_body_b,
                HIGHLIGHT_GREEN, ACCENT_GREEN, tmx, lh, sp, bh)
     y += c2h + gap
 
-    # ── Card 3: Detalhes ──
+    # ── Card 3: Detalhes (só com erros) ──
     if errors:
         draw = _glass(img, cx0, y, cx1, y + c3h)
         _draw_det(draw, tsx, y + CARD_PAD, errors, f_sec, f_det, f_det_b, mx=tmx)
         y += c3h + 32
     else:
-        y += 12
+        y += 24
 
     # ── Encorajamento ──
     if enc:
-        # Trunca por largura em pixels (mais preciso que contar chars)
         max_enc_w = W - PAD * 2
         enc = _truncate(enc, f_enc, max_enc_w)
         ew = _tw(enc, f_enc)
