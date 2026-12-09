@@ -16,7 +16,6 @@ Design goals:
 from __future__ import annotations
 
 import logging
-import math
 import re
 import time
 from functools import lru_cache
@@ -25,7 +24,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-from config import AUDIO_CACHE_DIR, FONTS_DIR
+from config import AUDIO_CACHE_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -137,10 +136,6 @@ def _f(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
             return ImageFont.truetype(n, size)
         except OSError:
             pass
-    for n in names:
-        p = FONTS_DIR / n
-        if p.exists():
-            return ImageFont.truetype(str(p), size)
     try:
         path = (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"

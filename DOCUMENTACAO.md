@@ -1,6 +1,6 @@
 # English Teacher Bot — Documentação do código
 
-> Retrato do projeto em **09/12/2026**, depois da migração da Evolution API para a **WhatsApp Cloud API oficial da Meta** (branch `cloud-api`).
+> Retrato do projeto em **09/12/2026**, depois da migração da Evolution API para a **WhatsApp Cloud API oficial da Meta** e da limpeza dos restos da Evolution (código, Docker e banco).
 
 ---
 
@@ -44,9 +44,9 @@ Tudo fica salvo em PostgreSQL: alunos, conversas, mensagens, correções e progr
                                                                ▼
                                          ┌──────────────────────────────────────┐
                                          │ PostgreSQL 15 (postgres), banco      │
-                                         │ evolution: tabelas do bot (users,     │
-                                         │ messages…) + tabelas antigas da       │
-                                         │ Evolution (PascalCase, não usadas)    │
+                                         │ evolution: só as 9 tabelas do bot     │
+                                         │ (users, messages, corrections…)       │
+                                         │                                       │
                                          └──────────────────────────────────────┘
                                                   ▲  pgAdmin (127.0.0.1:5050)
 ```
@@ -54,7 +54,7 @@ Tudo fica salvo em PostgreSQL: alunos, conversas, mensagens, correções e progr
 - A **Meta** entrega cada evento com um POST no webhook público. O **Caddy** termina o TLS e só deixa passar `/webhook/whatsapp*`.
 - O bot **valida a assinatura**, responde **200 na hora** e processa a mensagem em **background**.
 - As respostas saem por chamadas REST à Graph API (`https://graph.facebook.com/v25.0/...`) com o token Bearer.
-- O banco continua se chamando `evolution` (é o mesmo volume de antes). As tabelas da Evolution em PascalCase ficaram lá, intactas, e o bot não as usa.
+- O banco continua se chamando `evolution` e o usuário `evo_user` (é o mesmo volume de antes); os nomes são históricos e ficam como estão. As tabelas da Evolution foram apagadas em 09/12/2026 (ver §12).
 
 ---
 
@@ -73,11 +73,11 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 
 **Recursos externos.** A rede `evolution_default` e o volume `evolution_postgres_data` (dados do banco) são `external: true`: já existem no servidor e não são criados pelo compose. Os volumes `caddy_data` e `caddy_config` são criados pelo compose.
 
-**Evolution API (desativada).** O serviço saiu do compose. O arquivo `.env.evolution` e o volume `evolution_evolution_instances` **continuam no disco**, mas não são usados. Podem ser apagados quando você tiver certeza de que não vai voltar atrás.
+**Evolution API (removida).** O serviço saiu do compose e, em 09/12/2026, saíram também o volume `evolution_evolution_instances`, as imagens Docker da Evolution, o `.env.evolution` e a pasta `/opt/evolution` (backup em `/opt/backups-english-app/2026-12-09/`).
 
 **Dockerfile:** `python:3.11-slim` com fontes DejaVu (para a imagem de feedback), `libpq5`, `curl` e **`ffmpeg`**. Healthcheck em `GET /health` a cada 30s. O `.dockerignore` exclui `.env` e `.env.*`, então nenhum segredo fica gravado na imagem. As variáveis entram pelo `env_file` do compose.
 
-**Volumes do bot:** `./audio_cache` (áudios recebidos, voz gerada e imagens) e `./assets` (somente leitura).
+**Volume do bot:** `./audio_cache` (áudios recebidos, voz gerada e imagens).
 
 ---
 
@@ -91,9 +91,9 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 | `WHATSAPP_APP_SECRET` | App Secret do app na Meta, usado para validar `X-Hub-Signature-256`. **Segredo** (**obrigatória**) |
 | `WHATSAPP_VERIFY_TOKEN` | Token aleatório (`openssl rand -hex 32`) que também é colado no painel da Meta para verificar o webhook (**obrigatória**) |
 | `WHATSAPP_PHONE_NUMBER_ID` | `1428015647071607` (**obrigatória**) |
-| `WHATSAPP_WABA_ID` | `1191918779880425` (referência; usado só para administração) |
+| `WHATSAPP_WABA_ID` | `1191918779880425`. O código não lê; fica no `.env` para consultas manuais à API (ex.: custos) |
 | `WHATSAPP_API_VERSION` | `v25.0` |
-| `PUBLIC_DOMAIN` | `englishteacherbot.duckdns.org`, usado pelo Caddy |
+| `PUBLIC_DOMAIN` | `englishteacherbot.duckdns.org`, usado só pelo Caddy (o bot não lê) |
 | `DATABASE_URL` | `postgresql+asyncpg://evo_user:<senha>@postgres:5432/evolution` (**obrigatória**, não tem mais senha padrão no código) |
 | `POSTGRES_PASSWORD` | Senha do Postgres. Só tem efeito na **primeira** criação do volume; depois a troca é feita com `ALTER USER` |
 | `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` | Login do pgAdmin |
@@ -183,7 +183,7 @@ São dois prompts diferentes, de propósito:
 ```
 English-App/
 ├── main.py                  # Entrypoint: logging, cria o app, sobe o uvicorn
-├── config.py                # Settings (pydantic) lidas do .env; cria audio_cache/ e assets/fonts/
+├── config.py                # Settings (pydantic) lidas do .env; cria audio_cache/
 ├── requirements.txt         # Dependências Python
 ├── Dockerfile               # Imagem do bot (com ffmpeg)
 ├── docker-compose.yml       # Stack: bot, postgres, pgadmin, caddy
@@ -191,12 +191,11 @@ English-App/
 ├── 001_schema.sql           # Schema canônico do banco do bot (aplicado manualmente)
 ├── scripts/
 │   └── unblock.py           # Desbloqueio manual / listagem de números bloqueados pelo anti-spam
-├── README.md / CLAUDE.md    # README antigo (desatualizado) / guia para o Claude Code
+├── README.md / CLAUDE.md    # Visão geral rápida / guia para o Claude Code
 ├── DOCUMENTACAO.md          # Este arquivo
-├── assets/fonts/            # Vazio, as fontes vêm do sistema (DejaVu)
 ├── audio_cache/             # Saída: .ogg recebidos, .mp3 convertidos, .ogg de voz, .png de feedback
 └── app/
-    ├── server.py            # create_app(): FastAPI, CORS, lifespan, /health (SELECT 1) e /
+    ├── server.py            # create_app(): FastAPI, lifespan, /health (SELECT 1) e /
     ├── routes/
     │   └── webhook.py       # ★ GET/POST /webhook/whatsapp, assinatura, dedup, background, máquina de estados
     ├── database/
@@ -209,14 +208,14 @@ English-App/
     │   ├── abuse_guard.py       # Anti-spam: bloqueio, bot em loop, limite por número, teto diário
     │   └── image_service.py     # Gera a imagem de feedback com Pillow
     ├── models/
-    │   └── session.py       # Enums ConversationState e EnglishLevel
+    │   └── session.py       # Enum EnglishLevel
     └── utils/
         └── helpers.py       # generate_id, clean_text, is_valid_level, setup_logging
 ```
 
 Removidos na migração: `setup_webhook.py` (registrava o webhook da Evolution via ngrok), `app/services/session_manager.py` e as classes `Session`/`ChatMessage` (sessões em memória, substituídas pelo banco há tempos).
 
-Arquivos `*.bak` e `.env.broken-*`, `.env.pre-docker-compose`, `.env.bak-*` são **backups manuais**, não código.
+Os backups manuais antigos (`*.bak`, `.env.broken-*`, `.env.bak-*`, `.env.pre-docker-compose`, `.env.evolution*`, `*.log`) saíram da pasta e estão em `/opt/backups-english-app/2026-12-09/arquivos-removidos/`.
 
 ### Detalhes por módulo
 
@@ -272,7 +271,7 @@ Arquivos `*.bak` e `.env.broken-*`, `.env.pre-docker-compose`, `.env.bak-*` são
 
 ## 7. Banco de dados (tabelas do bot)
 
-Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferramenta de migração. Usa as extensões `uuid-ossp` e `pgcrypto`, e um trigger `fn_update_timestamp` atualiza o `updated_at`. **A migração não alterou o schema nem apagou dados.**
+Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferramenta de migração. Usa a extensão `pgcrypto` (`gen_random_uuid()`), e um trigger `fn_update_timestamp` atualiza o `updated_at`. Em 09/12/2026 o arquivo foi conferido contra `pg_dump --schema-only` do banco de produção e bate (fora os `COMMENT`, que só existem no arquivo). O fim do arquivo tem INSERTs de teste (aluna fictícia `5547999990001`): não rode ele inteiro no banco de produção.
 
 | Tabela | Colunas principais | Para quê |
 |---|---|---|
@@ -283,7 +282,6 @@ Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferram
 | `corrections` | message_id, original_text, corrected_text, encouragement | Uma correção por mensagem do aluno |
 | `correction_errors` | correction_id, wrong_text, right_text, rule | Erros individuais |
 | `correction_tips` | correction_id, tip_text | Dicas |
-| `learning_paths`, `lessons`, `user_lessons` | — | **Ainda não usadas**, preparadas para um currículo estruturado |
 | `blocked_numbers` | phone (PK), reason, blocked_at, blocked_until (NULL = permanente), times_blocked | Números ignorados pelo anti-spam. A linha fica como histórico depois de vencer/desbloquear, e `times_blocked` conta os bloqueios (§10.1) |
 | `daily_outbound` | day (PK, data de America/Sao_Paulo), count, alert_sent | Envios bem-sucedidos por dia, para o teto global sobreviver a restart; `alert_sent` garante 1 alerta de teto por dia |
 
@@ -379,7 +377,7 @@ ssh -L 5050:localhost:5050 root@88.99.186.23
 - 🔲 O `WHATSAPP_TOKEN` e o `WHATSAPP_APP_SECRET` também foram colados em um chat. Considere gerar um token permanente novo (usuário de sistema) e redefinir o App Secret no painel, depois atualizar o `.env`.
 - 🔲 Ao criar o novo repositório: deixá-lo **privado**, conectar por SSH ou `gh auth`, e considerar limpar o commit `83499e2` do histórico.
 - 🔲 SSH: o root só entra com chave (ok), mas `PasswordAuthentication yes` vale para os outros usuários.
-- 🔲 Apagar `.env.evolution`, o volume `evolution_evolution_instances` e as tabelas PascalCase da Evolution quando a migração estiver consolidada (não foi feito, de propósito).
+- ✅ Restos da Evolution apagados (09/12/2026): `.env.evolution`, volume, imagens e tabelas. Ver §12.
 
 ### 10.1 Anti-spam (`app/services/abuse_guard.py`)
 
@@ -442,17 +440,16 @@ Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OU
 | 6 | `audio_cache/` | Arquivos gerados **nunca são apagados** | 🔲 Aberto |
 | 7 | `webhook.py` | Processamento dentro da requisição do webhook | ✅ **Resolvido** (200 imediato + background + dedup por wamid) |
 | 8 | `openai_service.correct_text` | Não usa `response_format={"type":"json_object"}`, e o fallback tem dicas em inglês | 🔲 Aberto |
-| 9 | `helpers.setup_logging` / `main.py` | Logs de acesso desligados e `bot.log` perdido a cada recriação do container | 🔲 Aberto (use `docker compose logs`) |
+| 9 | `helpers.setup_logging` / `main.py` | Logs de acesso desligados e `bot.log` perdido a cada recriação do container | ✅ **Resolvido**: o `bot.log` saiu, os logs ficam só no `docker compose logs` |
 | 10 | `config.py` | Senha fixa no `database_url` padrão | ✅ **Resolvido** |
-| 11 | `server.py` | CORS `allow_origins=["*"]` com `allow_credentials=True` | 🔲 Aberto (o Caddy já não expõe nada além do webhook) |
+| 11 | `server.py` | CORS `allow_origins=["*"]` com `allow_credentials=True` | ✅ **Resolvido**: middleware CORS removido |
 | 12 | Versões | O banner mostra v1.0.0 e o FastAPI mostra v2.0.0 | 🔲 Aberto (cosmético) |
-| 13 | Código morto | `session_manager.py`, `Session`/`ChatMessage`, `setup_webhook.py` | ✅ **Resolvido** (as tabelas de lições continuam, para o currículo futuro) |
+| 13 | Código morto | `session_manager.py`, `Session`/`ChatMessage`, `setup_webhook.py`, `ConversationState`, `sanitize_phone`, imports sem uso, tabelas de lições | ✅ **Resolvido** (09/12/2026) |
 | 14 | `evolution_api` | Imagem `:latest` | ✅ N/A (serviço removido) |
 
 Limitações novas, conscientes:
 - A deduplicação, as tasks em background e os contadores do anti-spam por número ficam **em memória**: se o container reiniciar no meio de um processamento, aquela mensagem se perde (a Meta já recebeu 200 e não reenvia). Isso é aceitável com 1 worker.
 - O "digitando…" da Meta some depois de ~25s ou quando sai a resposta. Áudios longos podem ficar um tempo sem indicador.
-- O `README.md` ainda descreve o setup antigo (Evolution + ngrok). Vale reescrever.
 
 **Não há testes automatizados, linter nem CI.** Para validar mudanças, suba a stack, rode os testes de `curl` da seção 9 e converse com o bot.
 
@@ -463,3 +460,13 @@ Limitações novas, conscientes:
 - Commit `f2bbe34` na `main` com o estado anterior (ajustes da imagem, portas em `127.0.0.1`, docs). Branch `cloud-api` criada a partir dele.
 - `.env`: entraram as variáveis `WHATSAPP_*` e `PUBLIC_DOMAIN`. Saíram as da Evolution e o `NGROK_URL`. Backup do `.env` anterior em `.env.bak-pre-cloudapi`.
 - Testes feitos depois do deploy: verificação GET → `123`; token errado → 403; POST sem assinatura ou com assinatura errada → 403; POST assinado → 200 (com `statuses` e com `reaction`, e o reenvio do mesmo wamid foi deduplicado); rota qualquer → 404; `http://` → 308 para `https://`; `/health` local → `connected`. Pela Graph API: token válido (`GET /{phone_id}` → `platform_type: CLOUD_API`), upload de mídia ok, TTS gerado em ogg/opus.
+
+## 13. Limpeza dos restos da Evolution (09/12/2026)
+
+Backup antes de tudo em `/opt/backups-english-app/2026-12-09/`: `banco.sql` (pg_dump completo, com as tabelas da Evolution), `english-app.tar.gz` (pasta inteira, com os `.env`), `arquivos-removidos/` e `opt-evolution/`.
+
+- **Git:** a `main` em disco tinha voltado para a versão Evolution. A branch `cloud-api` foi recriada a partir de `9eb8bac` (código idêntico ao que roda no container) e mesclada na `main`.
+- **Pasta:** saíram `venv/`, `__pycache__/`, `assets/` (e a montagem no compose), os backups `.env.*`/`*.bak`/`*.log` e os arquivos de `audio_cache/` com mais de 7 dias.
+- **Código morto:** `ConversationState`, `EnglishLevel.cefr`, `sanitize_phone`, o `FileHandler("bot.log")`, a busca de fontes em `assets/fonts`, o middleware CORS, `ASSETS_DIR`/`FONTS_DIR`/`bot_language`/`whatsapp_waba_id`/`public_domain` do `config.py` e imports sem uso. Do `requirements.txt` saíram `python-multipart`, `python-dotenv` e `pydantic` (os dois últimos continuam instalados como dependência).
+- **Docker:** volume `evolution_evolution_instances` e imagens `evoapicloud/evolution-api` e `atendai/evolution-*` removidos; `/opt/evolution` foi para o backup.
+- **Banco:** `DROP` nas 37 tabelas da Evolution (PascalCase + `_prisma_migrations`), nos 7 tipos enum dela e nas tabelas vazias `learning_paths`, `lessons` e `user_lessons`. Ficaram as 9 tabelas do bot; o banco caiu de 31 MB para 9 MB.

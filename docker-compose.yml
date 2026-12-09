@@ -1,5 +1,6 @@
 # English-App — bot + Postgres + pgAdmin + Caddy (HTTPS público só para o webhook)
 # Reutiliza o volume do banco e a network existentes: zero migração de dados.
+# Os nomes evolution_*, evo_user e o banco "evolution" são históricos (ficam como estão).
 
 services:
 
@@ -18,7 +19,6 @@ services:
       - "127.0.0.1:8000:8000"   # só local; a internet chega pelo Caddy
     volumes:
       - ./audio_cache:/app/audio_cache
-      - ./assets:/app/assets:ro
     depends_on:
       postgres:
         condition: service_healthy

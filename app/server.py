@@ -8,7 +8,6 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
@@ -42,15 +41,6 @@ def create_app() -> FastAPI:
         description="Bot professor de inglês via WhatsApp",
         version="2.0.0",
         lifespan=lifespan,
-    )
-
-    # CORS (útil se adicionar painel admin no futuro)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
     )
 
     app.include_router(webhook_router)

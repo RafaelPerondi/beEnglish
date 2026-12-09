@@ -1,12 +1,15 @@
 -- ============================================================
--- ENGLISH TEACHER BOT — PostgreSQL Database Schema v1.0
+-- ENGLISH TEACHER BOT — schema do PostgreSQL
 -- ============================================================
--- Compatível com PostgreSQL 14+
--- Execute com: psql -U seu_usuario -d english_bot -f 001_schema.sql
+-- Compatível com PostgreSQL 14+ (produção: postgres:15).
+-- Sem ferramenta de migração: aplique à mão e mantenha
+-- app/database/models.py em sincronia.
+--   psql -U evo_user -d evolution -f 001_schema.sql
+-- O banco "evolution" e o usuário "evo_user" têm esses nomes
+-- por razões históricas e ficam como estão.
 -- ============================================================
 
 -- Garante extensão para UUID
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- ============================================================
@@ -154,62 +157,7 @@ CREATE TABLE IF NOT EXISTS correction_tips (
 COMMENT ON TABLE correction_tips IS 'Dicas práticas fornecidas em cada correção';
 
 -- ============================================================
--- 8. TABELA: learning_paths (Trilhas de aprendizado — futuro)
--- ============================================================
--- Preparação para trilhas estruturadas de ensino.
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS learning_paths (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name            VARCHAR(100) NOT NULL,
-    description     TEXT,
-    target_level    VARCHAR(2) NOT NULL CHECK (target_level IN ('A', 'B', 'C')),
-    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
-    sort_order      INT NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-COMMENT ON TABLE learning_paths IS 'Trilhas de aprendizado estruturadas (feature futura)';
-
--- ============================================================
--- 9. TABELA: lessons (Lições dentro de trilhas — futuro)
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS lessons (
-    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    learning_path_id    UUID NOT NULL REFERENCES learning_paths(id) ON DELETE CASCADE,
-    title               VARCHAR(200) NOT NULL,
-    description         TEXT,
-    content             TEXT,
-    sort_order          INT NOT NULL DEFAULT 0,
-    is_active           BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-COMMENT ON TABLE lessons IS 'Lições individuais dentro de uma trilha';
-
--- ============================================================
--- 10. TABELA: user_lessons (Progresso do aluno em lições — futuro)
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS user_lessons (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    lesson_id       UUID NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-    status          VARCHAR(15) NOT NULL DEFAULT 'not_started'
-                        CHECK (status IN ('not_started', 'in_progress', 'completed')),
-    score           INT CHECK (score >= 0 AND score <= 100),
-    started_at      TIMESTAMPTZ,
-    completed_at    TIMESTAMPTZ,
-
-    CONSTRAINT uq_user_lesson UNIQUE (user_id, lesson_id)
-);
-
-COMMENT ON TABLE user_lessons IS 'Progresso do aluno em cada lição';
-
-
--- ============================================================
--- 11. TABELA: blocked_numbers (Números bloqueados por abuso)
+-- 8. TABELA: blocked_numbers (Números bloqueados por abuso)
 -- ============================================================
 -- Preenchida automaticamente pelo detector de bot em loop.
 -- blocked_until NULL = bloqueio permanente. Um bloqueio vencido
@@ -229,7 +177,7 @@ CREATE TABLE IF NOT EXISTS blocked_numbers (
 COMMENT ON TABLE blocked_numbers IS 'Números ignorados por abuso (blocked_until NULL = permanente)';
 
 -- ============================================================
--- 12. TABELA: daily_outbound (Envios bem-sucedidos por dia)
+-- 9. TABELA: daily_outbound (Envios bem-sucedidos por dia)
 -- ============================================================
 -- Teto global MAX_OUTBOUND_PER_DAY. O dia é o de America/Sao_Paulo.
 -- ============================================================
@@ -253,11 +201,9 @@ CREATE INDEX IF NOT EXISTS idx_users_phone ON users (phone);
 CREATE INDEX IF NOT EXISTS idx_conversations_user_id ON conversations (user_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_user_state ON conversations (user_id, state)
     WHERE state != 'ended';
-CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations (updated_at DESC);
 
 -- Messages: buscar por conversa (ordem cronológica)
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created_at);
 
 -- Corrections: buscar por mensagem
 CREATE INDEX IF NOT EXISTS idx_corrections_message ON corrections (message_id);
@@ -271,9 +217,6 @@ CREATE INDEX IF NOT EXISTS idx_correction_tips_correction ON correction_tips (co
 -- User progress: buscar por user_id
 CREATE INDEX IF NOT EXISTS idx_user_progress_user ON user_progress (user_id);
 
--- User lessons: buscar por user_id
-CREATE INDEX IF NOT EXISTS idx_user_lessons_user ON user_lessons (user_id);
-CREATE INDEX IF NOT EXISTS idx_user_lessons_lesson ON user_lessons (lesson_id);
 
 
 -- ============================================================

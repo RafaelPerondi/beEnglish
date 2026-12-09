@@ -1,94 +1,49 @@
-# 🎓 English Teacher Bot — WhatsApp
+# English Teacher Bot — WhatsApp
 
-Bot professor de inglês via WhatsApp usando IA (OpenAI GPT + Whisper + TTS).
+Bot professor de inglês no WhatsApp. O aluno conversa por texto ou áudio, o bot corrige, dá dicas em português e continua a conversa no nível dele.
 
-## Arquitetura
+**Stack:** Python 3.11 · FastAPI · PostgreSQL 15 (SQLAlchemy async) · OpenAI (GPT, Whisper, TTS) · Pillow · **WhatsApp Cloud API oficial da Meta** (Graph API via httpx) · Caddy (HTTPS) · Docker Compose.
+
+A documentação completa (infra, variáveis, fluxo, banco, anti-spam, testes) está em **[`DOCUMENTACAO.md`](DOCUMENTACAO.md)**.
+
+## Estrutura
 
 ```
-english_teacher_bot/
-├── main.py                  # Ponto de entrada
-├── config.py                # Configurações centralizadas
-├── .env.example             # Variáveis de ambiente (template)
-├── requirements.txt
-├── app/
-│   ├── server.py            # App FastAPI
-│   ├── routes/
-│   │   └── webhook.py       # Endpoints do webhook
-│   ├── services/
-│   │   ├── openai_service.py    # GPT, Whisper, TTS
-│   │   ├── whatsapp_service.py  # Evolution API
-│   │   ├── session_manager.py   # Gerenciamento de sessões
-│   │   └── image_service.py     # Geração de imagens (Pillow)
-│   ├── models/
-│   │   └── session.py       # Modelos de dados
-│   └── utils/
-│       └── helpers.py       # Funções auxiliares
-├── assets/
-│   └── fonts/               # Fontes para imagens
-└── audio_cache/             # Cache temporário de áudios
+English-App/
+├── main.py              # Entrypoint (uvicorn)
+├── config.py            # Settings lidas do .env
+├── docker-compose.yml   # bot, postgres, pgadmin, caddy
+├── Dockerfile
+├── Caddyfile            # HTTPS público só para /webhook/whatsapp*
+├── 001_schema.sql       # Schema do banco (aplicado à mão)
+├── scripts/unblock.py   # Desbloqueio de números barrados pelo anti-spam
+├── audio_cache/         # Áudios e imagens gerados
+└── app/
+    ├── server.py                # App FastAPI, /health
+    ├── routes/webhook.py        # Webhook da Meta + máquina de estados do bot
+    ├── services/                # whatsapp, openai, image, abuse_guard
+    ├── database/                # conexão, modelos, repositório
+    ├── models/session.py        # Níveis de inglês
+    └── utils/helpers.py
 ```
 
-## Pré-requisitos
-
-1. **Python 3.10+**
-2. **Conta OpenAI** com créditos (API Key)
-3. **Evolution API** rodando (local ou servidor)
-4. **ngrok** instalado (para expor o servidor local)
-5. **Chip pré-pago** conectado à Evolution API
-
-## Instalação
+## Subir
 
 ```bash
-# 1. Clone ou copie o projeto
-cd english_teacher_bot
-
-# 2. Crie um ambiente virtual
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # Linux/Mac
-
-# 3. Instale as dependências
-pip install -r requirements.txt
-
-# 4. Configure o .env
-copy .env.example .env
-# Edite o .env com suas credenciais
-
-# 5. Inicie o ngrok (em outro terminal)
-.\ngrok http 8000
-
-# 6. Copie a URL do ngrok para o .env (NGROK_URL)
-
-# 7. Rode o bot
-python main.py
+cp .env.example .env        # preencha as credenciais (ver DOCUMENTACAO.md §4)
+docker compose up -d --build
+docker compose logs -f bot
+curl -s localhost:8000/health
 ```
 
-## Configuração da Evolution API
+O compose usa a rede `evolution_default` e o volume `evolution_postgres_data` como `external: true` (já existem no servidor). O banco se chama `evolution` e o usuário `evo_user` por razões históricas.
 
-1. Crie uma instância na Evolution API
-2. Conecte o chip (QR Code)
-3. Configure o webhook apontando para: `{NGROK_URL}/webhook/messages`
-4. Eventos: `MESSAGES_UPSERT`
+O webhook é configurado no painel da Meta: callback `https://$PUBLIC_DOMAIN/webhook/whatsapp`, verify token `WHATSAPP_VERIFY_TOKEN`, campo `messages`.
 
-## Fluxo do Bot
+## Fluxo do bot
 
 ```
-Cliente envia msg → Bot pede nome
-                  → Bot pede nível (A/B/C)
-                  → Bot pede tema
-                  → Bot envia áudio sobre o tema
-                  → Cliente responde (áudio ou texto)
-                      ├── Áudio: Imagem com transcrição + correção + dicas
-                      └── Texto: Correção por texto
+new → waiting_name → waiting_level (botões A/B/C) → waiting_topic (lista) → chatting
 ```
 
-## Próximos Passos (preparado para)
-
-- [ ] Banco de dados (PostgreSQL/SQLite)
-- [ ] Sistema de pagamentos (Stripe/Mercado Pago)
-- [ ] Painel administrativo
-- [ ] Múltiplos idiomas
-- [ ] Histórico de progresso do aluno
-- [ ] Níveis mais granulares
-
-Teste de sincronização
+Em `chatting`, um turno de texto gera 1 mensagem (correção + resposta) e um turno de áudio gera 3 (imagem de feedback, mensagem de voz e texto).
