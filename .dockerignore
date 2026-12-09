@@ -32,10 +32,6 @@ audio_cache/
 *.bak
 *.tar.gz
 *.sqlc
-ngrok.exe
-setup.bat
-start.bat
-.env.save
 .env.example
 
 # Docker (não recursivo)

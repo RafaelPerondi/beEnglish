@@ -9,8 +9,7 @@
 -- por razões históricas e ficam como estão.
 -- ============================================================
 
--- Garante extensão para UUID
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+-- gen_random_uuid() é nativo do Postgres desde a versão 13 (sem extensão).
 
 -- ============================================================
 -- 1. TABELA: users (Alunos)

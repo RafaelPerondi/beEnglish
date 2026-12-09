@@ -5,7 +5,12 @@ Funções utilitárias do bot.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
+
+from config import AUDIO_CACHE_DIR
+
+logger = logging.getLogger(__name__)
 
 
 def generate_id() -> str:
@@ -21,6 +26,32 @@ def is_valid_level(text: str) -> bool:
 def clean_text(text: str) -> str:
     """Limpa texto removendo espaços extras."""
     return " ".join(text.split()).strip()
+
+
+def remove_turn_files(turn_id: str) -> None:
+    """Apaga do audio_cache todos os arquivos do turno ({turn_id}.ogg, .mp3, .png, _reply.ogg)."""
+    for path in AUDIO_CACHE_DIR.glob(f"{turn_id}*"):
+        try:
+            path.unlink()
+        except OSError as e:
+            logger.warning("Não consegui apagar %s: %s", path.name, e)
+
+
+def purge_old_cache_files(max_age_seconds: float = 86400) -> int:
+    """Apaga arquivos do audio_cache mais velhos que max_age_seconds (sobras de crash).
+    Ignora arquivos ocultos (.gitkeep). Devolve quantos apagou."""
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for path in AUDIO_CACHE_DIR.iterdir():
+        if path.name.startswith(".") or not path.is_file():
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError as e:
+            logger.warning("Não consegui apagar %s: %s", path.name, e)
+    return removed
 
 
 def setup_logging() -> None:

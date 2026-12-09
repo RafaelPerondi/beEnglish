@@ -23,7 +23,7 @@ from app.models.session import EnglishLevel
 from app.database.connection import get_db
 from app.database.repository import UserRepository
 from app.services import abuse_guard, openai_service, whatsapp_service, image_service
-from app.utils.helpers import generate_id, is_valid_level, clean_text
+from app.utils.helpers import generate_id, is_valid_level, clean_text, remove_turn_files
 
 logger = logging.getLogger(__name__)
 
@@ -352,8 +352,17 @@ async def _handle_chatting(phone, text, audio_id, user, conv, repo: UserReposito
 
 
 async def _handle_audio_response(phone, audio_id, user, conv, repo: UserRepository):
-    """Áudio: imagem de feedback (dicas na legenda) + áudio de voz + texto da resposta."""
-    audio_path = AUDIO_CACHE_DIR / f"{generate_id()}.ogg"
+    """Áudio: imagem de feedback (dicas na legenda) + áudio de voz + texto da resposta.
+    Todos os arquivos do turno usam o mesmo id e são apagados no fim, mesmo com erro."""
+    turn_id = generate_id()
+    try:
+        await _audio_turn(phone, audio_id, turn_id, user, conv, repo)
+    finally:
+        remove_turn_files(turn_id)
+
+
+async def _audio_turn(phone, audio_id, turn_id, user, conv, repo: UserRepository):
+    audio_path = AUDIO_CACHE_DIR / f"{turn_id}.ogg"
     if not await whatsapp_service.download_media(audio_id, audio_path):
         await whatsapp_service.send_text(phone, MESSAGES["audio_download_failed"])
         return
@@ -373,13 +382,13 @@ async def _handle_audio_response(phone, audio_id, user, conv, repo: UserReposito
     await repo.save_correction(user_msg.id, correction)
     await repo.increment_progress(user.id, errors_found=len(correction.get("errors", [])))
 
-    image_path = image_service.generate_feedback_image(correction, generate_id())
+    image_path = image_service.generate_feedback_image(correction, turn_id)
     tips = correction.get("tips", [])
     caption = ("📚 *Dicas:*\n\n" + "\n".join(f"💡 {tip}" for tip in tips)) if tips else None
     await whatsapp_service.send_image(phone, image_path, caption=caption)
 
     reply = await _conversation_reply(user, conv, repo)
-    reply_audio = await openai_service.text_to_speech(reply, generate_id())
+    reply_audio = await openai_service.text_to_speech(reply, f"{turn_id}_reply")
     await whatsapp_service.send_audio(phone, reply_audio, voice=True)
     await whatsapp_service.send_text(phone, f"📝 _{reply}_")
 

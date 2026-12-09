@@ -77,7 +77,7 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 
 **Dockerfile:** `python:3.11-slim` com fontes DejaVu (para a imagem de feedback), `libpq5`, `curl` e **`ffmpeg`**. Healthcheck em `GET /health` a cada 30s. O `.dockerignore` exclui `.env` e `.env.*`, então nenhum segredo fica gravado na imagem. As variáveis entram pelo `env_file` do compose.
 
-**Volume do bot:** `./audio_cache` (áudios recebidos, voz gerada e imagens).
+**Volume do bot:** `./audio_cache` (áudios recebidos, voz gerada e imagens). São temporários: cada turno de áudio apaga os seus arquivos ao terminar (mesmo com erro), e ao iniciar o bot apaga o que tiver mais de 1 dia.
 
 ---
 
@@ -157,6 +157,7 @@ Cada aluno tem uma **conversa ativa**, guardada na tabela `conversations` com o 
 5. Envia a **imagem de feedback** com as **dicas na legenda** (até 1024 caracteres).
 6. Gera a resposta, converte em **voz** com TTS (`opus` → `.ogg`) e envia como **mensagem de voz** (`"voice": true`).
 7. Envia o texto da resposta.
+8. Num `finally`, apaga os arquivos do turno (`{id}.ogg`, `{id}.mp3`, `{id}.png`, `{id}_reply.ogg`), mesmo se algo falhou no meio.
 
 ### Mensagens enviadas por turno
 
@@ -271,7 +272,7 @@ Os backups manuais antigos (`*.bak`, `.env.broken-*`, `.env.bak-*`, `.env.pre-do
 
 ## 7. Banco de dados (tabelas do bot)
 
-Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferramenta de migração. Usa a extensão `pgcrypto` (`gen_random_uuid()`), e um trigger `fn_update_timestamp` atualiza o `updated_at`. Em 09/12/2026 o arquivo foi conferido contra `pg_dump --schema-only` do banco de produção e bate (fora os `COMMENT`, que só existem no arquivo). O fim do arquivo tem INSERTs de teste (aluna fictícia `5547999990001`): não rode ele inteiro no banco de produção.
+Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferramenta de migração. Os ids usam `gen_random_uuid()`, nativo do Postgres desde a 13 (a extensão `pgcrypto` continua instalada no banco de produção, mas o schema não depende mais dela), e um trigger `fn_update_timestamp` atualiza o `updated_at`. Em 09/12/2026 o arquivo foi conferido contra `pg_dump --schema-only` do banco de produção e bate (fora os `COMMENT`, que só existem no arquivo). O fim do arquivo tem INSERTs de teste (aluna fictícia `5547999990001`): não rode ele inteiro no banco de produção.
 
 | Tabela | Colunas principais | Para quê |
 |---|---|---|
@@ -437,7 +438,7 @@ Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OU
 | 3 | `Dockerfile` | O `ffmpeg` não estava instalado na imagem | ✅ **Resolvido** |
 | 4 | `openai_service.transcribe_audio` | `subprocess.run` síncrono travava o event loop | ✅ **Resolvido** (`asyncio.create_subprocess_exec`) |
 | 5 | `server.py` `/health` | Respondia `"connected"` fixo | ✅ **Resolvido** (`SELECT 1` real, 503 se falhar) |
-| 6 | `audio_cache/` | Arquivos gerados **nunca são apagados** | 🔲 Aberto |
+| 6 | `audio_cache/` | Arquivos gerados nunca eram apagados | ✅ Resolvido: apagados no fim do turno + limpeza de >1 dia no startup |
 | 7 | `webhook.py` | Processamento dentro da requisição do webhook | ✅ **Resolvido** (200 imediato + background + dedup por wamid) |
 | 8 | `openai_service.correct_text` | Não usa `response_format={"type":"json_object"}`, e o fallback tem dicas em inglês | 🔲 Aberto |
 | 9 | `helpers.setup_logging` / `main.py` | Logs de acesso desligados e `bot.log` perdido a cada recriação do container | ✅ **Resolvido**: o `bot.log` saiu, os logs ficam só no `docker compose logs` |

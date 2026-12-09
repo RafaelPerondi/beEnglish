@@ -14,6 +14,7 @@ from sqlalchemy import text
 from app.routes.webhook import router as webhook_router
 from app.services import whatsapp_service
 from app.database.connection import init_db, close_db, get_db
+from app.utils.helpers import purge_old_cache_files
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,10 @@ async def lifespan(app: FastAPI):
 
     await init_db()
     logger.info("🗄️  Banco de dados conectado")
+
+    removed = purge_old_cache_files(max_age_seconds=86400)
+    if removed:
+        logger.info("🧹 audio_cache: %d arquivo(s) com mais de 1 dia apagado(s)", removed)
 
     logger.info("📡 Webhook pronto em /webhook/whatsapp (WhatsApp Cloud API)")
     yield

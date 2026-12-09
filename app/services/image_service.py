@@ -396,7 +396,7 @@ def _dot_aligned(draw, x: int, y_text: int, font, color,
 # Text with highlights
 # ─────────────────────────────────────────────
 
-def _render_hl(draw, sx, sy, text, hl_mask, f, fb, hlc, hltc, mx, lh, sp, bh):
+def _render_hl(draw, sx, sy, text, hl_mask, f, fb, hlc, hltc, mx, lh, sp):
     """
     Renderiza texto com highlights "pill" centralizados opticamente.
 
@@ -479,7 +479,7 @@ _DET_ROW = 40
 _DET_GAP = 16
 
 
-def _meas_det(errors, fl, fd):
+def _meas_det(errors, fl):
     if not errors:
         return 0
     return _th(fl) + 24 + len(errors) * (_DET_ROW + _DET_GAP) - _DET_GAP
@@ -673,7 +673,6 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
 
     lh = _lh(f_body)
     sp = _tw(" ", f_body) + 4
-    bh = _th(f_body)
 
     sec_hdr = _th(f_sec) + 20
 
@@ -686,7 +685,7 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
     c2h = CARD_PAD + sec_hdr + t2h + CARD_PAD
 
     if errors:
-        di = _meas_det(errors, f_sec, f_det)
+        di = _meas_det(errors, f_sec)
         c3h = CARD_PAD + di + CARD_PAD
     else:
         c3h = 0
@@ -765,7 +764,7 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
     draw.text((tx_txt, cy), "O que você disse", font=f_sec, fill=TEXT_DARK)
     cy += sec_hdr
     _render_hl(draw, tsx, cy, original, ws_mask, f_body, f_body_b,
-               HIGHLIGHT_YELLOW, TEXT_DARK, tmx, lh, sp, bh)
+               HIGHLIGHT_YELLOW, TEXT_DARK, tmx, lh, sp)
     y += c1h + gap
 
     # ── Card 2: Versão corrigida (sempre) ──
@@ -775,7 +774,7 @@ def generate_feedback_image(correction_data: dict, filename: str) -> Path:
     draw.text((tx_txt, cy), "Versão corrigida", font=f_sec, fill=TEXT_DARK)
     cy += sec_hdr
     _render_hl(draw, tsx, cy, corrected, rs_mask, f_body, f_body_b,
-               HIGHLIGHT_GREEN, ACCENT_GREEN, tmx, lh, sp, bh)
+               HIGHLIGHT_GREEN, ACCENT_GREEN, tmx, lh, sp)
     y += c2h + gap
 
     # ── Card 3: Detalhes (só com erros) ──
