@@ -90,3 +90,5 @@ Cliente envia msg → Bot pede nome
 - [ ] Múltiplos idiomas
 - [ ] Histórico de progresso do aluno
 - [ ] Níveis mais granulares
+
+Teste de sincronização
