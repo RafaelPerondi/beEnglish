@@ -18,8 +18,8 @@ Estado em memória (contadores e cache de bloqueio) é proposital: é barato e
 um restart só "perdoa" os contadores por número; bloqueios e o contador
 global de envios ficam no banco.
 
-Alertas ao admin (ADMIN_PHONE, opcional): 1 texto por bloqueio e 1 por dia quando
-o teto é atingido. Não contam para o teto nem são barrados por ele; se a Meta
+Alertas ao admin (ADMIN_PHONE, opcional): 1 texto por bloqueio, 1 por dia quando
+o teto é atingido e 1 por número novo (primeira mensagem, notify_new_user). Não contam para o teto nem são barrados por ele; se a Meta
 recusar (janela de 24h do admin fechada), só fica no log.
 """
 
@@ -79,6 +79,13 @@ def _spawn(coro) -> None:
     task = asyncio.create_task(coro)
     _alert_tasks.add(task)
     task.add_done_callback(_alert_tasks.discard)
+
+
+def notify_new_user(phone: str) -> None:
+    """Número que ainda não existia em users mandou a 1ª mensagem: avisa o admin (em background)."""
+    if phone == _admin_phone():
+        return
+    _spawn(_alert_admin(f"📱 O número +{phone} mandou mensagem para você."))
 
 
 # ─────────────────────────────────────────────

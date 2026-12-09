@@ -105,7 +105,7 @@ Arquivo: `docker-compose.yml`. São 4 serviços na rede externa `evolution_defau
 | `BLOCK_HOURS` | Opcional, padrão 24. Duração de cada bloqueio temporário |
 | `LOOP_PERMANENT_AFTER` | Opcional, padrão 3. A partir do N-ésimo bloqueio do mesmo número, o bloqueio é permanente |
 | `MAX_OUTBOUND_PER_DAY` | Opcional, padrão 800. Teto global de envios bem-sucedidos por dia (America/Sao_Paulo) |
-| `ADMIN_PHONE` | Opcional. wa_id do admin (só dígitos, com DDI, como a Meta envia; hoje `554796962810`). Recebe alertas de bloqueio e de teto. Vazio = sem alertas |
+| `ADMIN_PHONE` | Opcional. wa_id do admin (só dígitos, com DDI, como a Meta envia; hoje `554796962810`). Recebe alertas de número novo, de bloqueio e de teto. Vazio = sem alertas |
 
 Removidas: `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE` e `NGROK_URL`.
 
@@ -289,6 +289,8 @@ Definido em `001_schema.sql`, que é aplicado manualmente porque não há ferram
 
 **Formato do telefone.** `users.phone` guarda só dígitos, no mesmo formato do `wa_id` da Cloud API (ex.: `554796962810`). Os 4 alunos vindos da Evolution já estavam assim (sem `@s.whatsapp.net`), então **não foi preciso UPDATE**. Atenção: alguns números brasileiros antigos ficam registrados no WhatsApp **sem o 9º dígito** (12 dígitos). O bot usa o `wa_id` como a Meta envia. Se um aluno antigo aparecer como aluno novo, compare o `from` do log com o `phone` salvo.
 
+Usuário novo (criado em `get_or_create_user`, que marca `repo.created_new_user`) gera alerta ao admin, ver §10.1.
+
 Ainda não são preenchidos pelo código: `total_errors_fixed`, `streak_days` e `is_active`.
 
 ---
@@ -396,7 +398,7 @@ Detalhes:
 - Contadores por número e o cache de bloqueio ficam **em memória** (um restart zera os contadores por número, o que é aceitável). Bloqueios e o contador global ficam no banco.
 - O bot reconsulta `blocked_numbers` a cada 60 s para números em cache, então um desbloqueio manual vale em até 1 minuto, sem restart.
 - O contador global conta texto, botões, lista, imagem e áudio aceitos pela Meta. `mark_as_read` não conta. Um envio que falha devolve a vaga. Turno de texto = 1 envio, turno de áudio = 3 (ver §5).
-- **Alertas ao admin** (`ADMIN_PHONE`): 1 texto por bloqueio (com motivo, validade e o comando para desbloquear) e 1 por dia quando o teto é atingido. Esse envio usa `send_text(..., billable=False)`: não conta para o teto e não é barrado por ele. A Meta só entrega texto livre se o admin mandou mensagem para o bot nas últimas 24 h; fora disso ela recusa (erro 131047) e o bot só registra um WARNING `Alerta ao admin ... não enviado`. Para garantir os alertas, mande qualquer mensagem ao bot uma vez por dia (ou crie um template aprovado no futuro).
+- **Alertas ao admin** (`ADMIN_PHONE`): 1 texto por bloqueio (com motivo, validade e o comando para desbloquear), 1 por dia quando o teto é atingido e 1 por **número novo**: quando um telefone que ainda não existe em `users` manda a primeira mensagem (e ela passa pelo anti-spam), o admin recebe `📱 O número +<telefone> mandou mensagem para você.` — sem limite nem filtro, exceto quando o número novo é o próprio `ADMIN_PHONE`. O alerta sai depois do commit, então só avisa de usuários realmente salvos (se o processamento falhar, a próxima mensagem do número avisa de novo). Esses envios usam `send_text(..., billable=False)`: não contam para o teto e não são barrados por ele. A Meta só entrega texto livre se o admin mandou mensagem para o bot nas últimas 24 h; fora disso ela recusa (erro 131047) e o bot só registra um WARNING `Alerta ao admin ... não enviado`. Para garantir os alertas, mande qualquer mensagem ao bot uma vez por dia (ou crie um template aprovado no futuro).
 - Meta e OpenAI só são chamadas depois que a mensagem passa pelas 4 verificações. Mensagens ignoradas não geram nem o log `Mensagem recebida`.
 
 **Ver bloqueados**
@@ -424,7 +426,7 @@ Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OU
 
 **Mudar os limites:** edite as variáveis de §4 no `.env` (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`, `LOOP_*`, `BLOCK_HOURS`, `MAX_OUTBOUND_PER_DAY`, `ADMIN_PHONE`) e rode `docker compose up -d --force-recreate bot` (`restart` não relê o `.env`). Recriar o container zera os contadores por número em memória, mas não os bloqueios nem o contador do dia.
 
-**Como foi testado (09/12/2026):** app em processo contra um banco temporário (`english_test`, apagado depois), com POSTs assinados com o `WHATSAPP_APP_SECRET`, número fictício `0000000000xx` e Meta/OpenAI substituídas por mocks (nenhuma mensagem real enviada). Resultados: 10 mensagens em 23 s → da 7ª em diante, nenhuma chamada à Meta nem à OpenAI; 5 mensagens com 0,3 s de intervalo → bloqueio de 24 h; mesmo texto 4× → bloqueio; desbloqueio via script + nova rajada → bloqueio permanente; com `MAX_OUTBOUND_PER_DAY=2` (só por variável de ambiente do teste) o 3º envio foi barrado, o ERROR apareceu uma vez e o teto continuou valendo depois de simular um restart. Ajustes do mesmo dia: 3 bloqueios seguidos do mesmo número → 24 h, 24 h, permanente, com 1 alerta ao admin (fictício) por bloqueio; alerta de teto enviado 1 vez mesmo após restart, sem contar para o teto; alerta recusado pela Meta (131047 simulado) só gerou WARNING.
+**Como foi testado (09/12/2026):** app em processo contra um banco temporário (`english_test`, apagado depois), com POSTs assinados com o `WHATSAPP_APP_SECRET`, número fictício `0000000000xx` e Meta/OpenAI substituídas por mocks (nenhuma mensagem real enviada). Resultados: 10 mensagens em 23 s → da 7ª em diante, nenhuma chamada à Meta nem à OpenAI; 5 mensagens com 0,3 s de intervalo → bloqueio de 24 h; mesmo texto 4× → bloqueio; desbloqueio via script + nova rajada → bloqueio permanente; com `MAX_OUTBOUND_PER_DAY=2` (só por variável de ambiente do teste) o 3º envio foi barrado, o ERROR apareceu uma vez e o teto continuou valendo depois de simular um restart. Ajustes do mesmo dia: 3 bloqueios seguidos do mesmo número → 24 h, 24 h, permanente, com 1 alerta ao admin (fictício) por bloqueio; alerta de teto enviado 1 vez mesmo após restart, sem contar para o teto; alerta recusado pela Meta (131047 simulado) só gerou WARNING. Alerta de número novo: 1ª mensagem de um número novo → 1 alerta; 2ª e 3ª → nenhum; 1ª mensagem do próprio admin → nenhum; alertas fora do contador de envios.
 
 ---
 

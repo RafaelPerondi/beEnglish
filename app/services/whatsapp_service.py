@@ -65,15 +65,16 @@ async def _post_message(payload: dict, what: str, billable: bool = True) -> bool
 
     url = _graph_url(f"{settings.whatsapp_phone_number_id}/messages")
     body = {"messaging_product": "whatsapp", **payload}
+    level = logging.ERROR if billable else logging.WARNING  # alerta ao admin / leitura: falha não é grave
     try:
         response = await _get_client().post(url, json=body, headers=_auth())
     except httpx.HTTPError as e:
-        logger.error("Falha de rede ao enviar %s: %s", what, e)
+        logger.log(level, "Falha de rede ao enviar %s: %s", what, e)
         ok = False
     else:
         ok = response.status_code < 400
         if not ok:
-            logger.error("Meta recusou %s (%s): %s", what, response.status_code, response.text)
+            logger.log(level, "Meta recusou %s (%s): %s", what, response.status_code, response.text)
 
     if billable:
         if ok:

@@ -237,6 +237,8 @@ async def _reset(phone: str) -> None:
         if conv:
             await repo.end_conversation(conv.id)
         await repo.create_conversation(user.id, state="waiting_name")
+    if repo.created_new_user:  # só depois do commit: o usuário existe de fato
+        abuse_guard.notify_new_user(phone)
     await whatsapp_service.send_text(phone, MESSAGES["reset"])
 
 
@@ -259,6 +261,10 @@ async def _process_message(
                 await _handle_waiting_topic(phone, text, reply_id, user, conv, repo)
             case "chatting":
                 await _handle_chatting(phone, text, audio_id, user, conv, repo)
+
+    # Número novo: alerta o admin só depois do commit (se deu erro, o usuário não foi salvo)
+    if repo.created_new_user:
+        abuse_guard.notify_new_user(phone)
 
 
 # ─────────────────────────────────────────────

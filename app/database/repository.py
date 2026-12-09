@@ -46,6 +46,7 @@ class UserRepository:
 
     def __init__(self, db: AsyncSession):
         self.db = db
+        self.created_new_user = False  # True se get_or_create_user criou o usuário nesta sessão
 
     # ──────────────────────────────────────
     # USERS
@@ -54,7 +55,7 @@ class UserRepository:
     async def get_or_create_user(self, phone: str) -> User:
         """
         Busca usuário pelo telefone.
-        Se não existir, cria um novo.
+        Se não existir, cria um novo (e marca self.created_new_user).
         """
         result = await self.db.execute(
             select(User).where(User.phone == phone)
@@ -65,6 +66,7 @@ class UserRepository:
             user = User(phone=phone)
             self.db.add(user)
             await self.db.flush()  # gera o ID sem commitar
+            self.created_new_user = True
             logger.info("Novo usuário criado: %s", phone)
 
         return user
