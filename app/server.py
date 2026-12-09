@@ -44,7 +44,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="English Teacher Bot",
         description="Bot professor de inglês via WhatsApp",
-        version="2.0.0",
+        version="2.1.0",
         lifespan=lifespan,
     )
 
@@ -63,6 +63,6 @@ def create_app() -> FastAPI:
 
     @app.get("/")
     async def root():
-        return {"name": "English Teacher Bot", "version": "2.0.0", "docs": "/docs"}
+        return {"name": "English Teacher Bot", "version": "2.1.0", "docs": "/docs"}
 
     return app

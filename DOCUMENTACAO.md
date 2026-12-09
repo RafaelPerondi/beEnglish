@@ -1,5 +1,7 @@
 # English Teacher Bot — Documentação do código
 
+**v2.1.0 — 09/12/2026:** migração para WhatsApp Cloud API, anti-spam, alertas ao admin e limpeza.
+
 > Retrato do projeto em **09/12/2026**, depois da migração da Evolution API para a **WhatsApp Cloud API oficial da Meta** e da limpeza dos restos da Evolution (código, Docker e banco).
 
 ---
@@ -444,7 +446,7 @@ Para liberar o bot depois de atingir o teto antes da meia-noite: aumente `MAX_OU
 | 9 | `helpers.setup_logging` / `main.py` | Logs de acesso desligados e `bot.log` perdido a cada recriação do container | ✅ **Resolvido**: o `bot.log` saiu, os logs ficam só no `docker compose logs` |
 | 10 | `config.py` | Senha fixa no `database_url` padrão | ✅ **Resolvido** |
 | 11 | `server.py` | CORS `allow_origins=["*"]` com `allow_credentials=True` | ✅ **Resolvido**: middleware CORS removido |
-| 12 | Versões | O banner mostra v1.0.0 e o FastAPI mostra v2.0.0 | 🔲 Aberto (cosmético) |
+| 12 | Versões | O banner mostrava v1.0.0 e o FastAPI v2.0.0 | ✅ Resolvido: tudo em v2.1.0 |
 | 13 | Código morto | `session_manager.py`, `Session`/`ChatMessage`, `setup_webhook.py`, `ConversationState`, `sanitize_phone`, imports sem uso, tabelas de lições | ✅ **Resolvido** (09/12/2026) |
 | 14 | `evolution_api` | Imagem `:latest` | ✅ N/A (serviço removido) |
 
