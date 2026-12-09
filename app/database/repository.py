@@ -306,30 +306,33 @@ class UserRepository:
             return False
         return block.blocked_until is None or block.blocked_until > datetime.now(timezone.utc)
 
-    async def block_number(self, phone: str, reason: str, hours: int) -> BlockedNumber:
+    async def block_number(
+        self, phone: str, reason: str, hours: int, permanent_after: int,
+    ) -> BlockedNumber:
         """
-        Bloqueia o número por `hours` horas. Se ele já tem histórico na tabela
-        (bloqueio anterior, vencido ou desbloqueado à mão), o bloqueio é permanente.
+        Bloqueia o número por `hours` horas e soma 1 em times_blocked (o histórico
+        fica na tabela mesmo depois de vencer ou ser desbloqueado). A partir do
+        `permanent_after`-ésimo bloqueio, o bloqueio é permanente.
         """
         now = datetime.now(timezone.utc)
         block = await self.db.get(BlockedNumber, phone)
         if block is None:
-            block = BlockedNumber(
-                phone=phone, reason=reason, blocked_at=now,
-                blocked_until=now + timedelta(hours=hours),
-            )
+            block = BlockedNumber(phone=phone, times_blocked=1)
             self.db.add(block)
         else:
-            block.reason = f"{reason} (reincidente)"
-            block.blocked_at = now
-            block.blocked_until = None
+            block.times_blocked += 1
+        block.reason = reason if block.times_blocked == 1 else f"{reason} (bloqueio nº {block.times_blocked})"
+        block.blocked_at = now
+        block.blocked_until = (
+            None if block.times_blocked >= permanent_after else now + timedelta(hours=hours)
+        )
         await self.db.flush()
         return block
 
     async def unblock_number(self, phone: str, forget: bool = False) -> bool:
         """
         Desbloqueia. Por padrão mantém a linha como histórico (blocked_until = agora),
-        então um novo bloqueio vira permanente. forget=True apaga o histórico.
+        então a contagem de bloqueios continua. forget=True apaga o histórico.
         """
         if forget:
             result = await self.db.execute(delete(BlockedNumber).where(BlockedNumber.phone == phone))
@@ -357,3 +360,17 @@ class UserRepository:
             .returning(DailyOutbound.count)
         )
         return (await self.db.execute(stmt)).scalar_one()
+
+    async def claim_cap_alert(self, day: date) -> bool:
+        """Marca que o alerta do teto do dia foi enviado. True só na primeira vez (atômico)."""
+        stmt = (
+            pg_insert(DailyOutbound)
+            .values(day=day, count=0, alert_sent=True)
+            .on_conflict_do_update(
+                index_elements=[DailyOutbound.day],
+                set_={"alert_sent": True},
+                where=DailyOutbound.alert_sent.is_(False),
+            )
+            .returning(DailyOutbound.day)
+        )
+        return (await self.db.execute(stmt)).first() is not None

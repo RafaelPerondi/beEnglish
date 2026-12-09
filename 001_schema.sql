@@ -213,8 +213,8 @@ COMMENT ON TABLE user_lessons IS 'Progresso do aluno em cada lição';
 -- ============================================================
 -- Preenchida automaticamente pelo detector de bot em loop.
 -- blocked_until NULL = bloqueio permanente. Um bloqueio vencido
--- continua aqui como histórico: se o número for bloqueado de novo,
--- o novo bloqueio é permanente (reincidente).
+-- continua aqui como histórico; times_blocked conta os bloqueios e,
+-- a partir de LOOP_PERMANENT_AFTER (padrão 3), o bloqueio é permanente.
 -- Desbloqueio manual: python scripts/unblock.py <telefone>
 -- ============================================================
 
@@ -222,7 +222,8 @@ CREATE TABLE IF NOT EXISTS blocked_numbers (
     phone           VARCHAR(20) PRIMARY KEY,
     reason          TEXT NOT NULL,
     blocked_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    blocked_until   TIMESTAMPTZ
+    blocked_until   TIMESTAMPTZ,
+    times_blocked   INT NOT NULL DEFAULT 1
 );
 
 COMMENT ON TABLE blocked_numbers IS 'Números ignorados por abuso (blocked_until NULL = permanente)';
@@ -235,7 +236,8 @@ COMMENT ON TABLE blocked_numbers IS 'Números ignorados por abuso (blocked_until
 
 CREATE TABLE IF NOT EXISTS daily_outbound (
     day             DATE PRIMARY KEY,
-    count           INT NOT NULL DEFAULT 0
+    count           INT NOT NULL DEFAULT 0,
+    alert_sent      BOOLEAN NOT NULL DEFAULT FALSE   -- alerta do teto já enviado ao admin
 );
 
 COMMENT ON TABLE daily_outbound IS 'Mensagens enviadas com sucesso por dia (teto diário global)';

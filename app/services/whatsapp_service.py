@@ -6,7 +6,8 @@ Em caso de erro, o corpo da resposta da Meta é registrado no log.
 
 Todo envio cobrável (texto, botões, lista, imagem, áudio) passa pelo teto diário
 global do abuse_guard: se o teto foi atingido, o envio é barrado antes da
-chamada à Meta. mark_as_read não conta.
+chamada à Meta. mark_as_read e os alertas ao admin (send_text(..., billable=False))
+não contam.
 """
 
 from __future__ import annotations
@@ -112,10 +113,12 @@ async def _upload_media(path: Path, mime_type: str) -> str | None:
 # Envio
 # ─────────────────────────────────────────────
 
-async def send_text(to: str, text: str) -> bool:
+async def send_text(to: str, text: str, billable: bool = True) -> bool:
+    """billable=False só para alertas ao admin: não conta nem é barrado pelo teto diário."""
     return await _post_message(
         {"to": to, "type": "text", "text": {"body": _cut(text, MAX_TEXT)}},
-        "texto",
+        "texto" if billable else "alerta ao admin",
+        billable=billable,
     )
 
 

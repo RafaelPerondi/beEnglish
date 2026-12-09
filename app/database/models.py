@@ -252,6 +252,7 @@ class BlockedNumber(Base):
     )
     # None = bloqueio permanente
     blocked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    times_blocked: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
 class DailyOutbound(Base):
@@ -259,3 +260,4 @@ class DailyOutbound(Base):
 
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    alert_sent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

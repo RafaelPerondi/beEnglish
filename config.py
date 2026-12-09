@@ -56,8 +56,10 @@ class Settings(BaseSettings):
     loop_burst_seconds: float = 2.0     # ...com menos de X s entre elas → bloqueio
     loop_repeat_count: int = 4          # mesmo texto N vezes seguidas...
     loop_repeat_minutes: int = 10       # ...dentro de X min → bloqueio
-    block_hours: int = 24               # duração do 1º bloqueio (reincidente: permanente)
+    block_hours: int = 24               # duração de cada bloqueio temporário
+    loop_permanent_after: int = 3       # a partir do N-ésimo bloqueio do mesmo número: permanente
     max_outbound_per_day: int = 800     # teto global de envios por dia (America/Sao_Paulo)
+    admin_phone: str = ""               # wa_id do admin (com DDI); recebe alertas de bloqueio/teto
 
 
 settings = Settings()

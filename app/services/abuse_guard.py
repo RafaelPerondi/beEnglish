@@ -6,7 +6,8 @@ Regra de ouro: quem abusa é IGNORADO EM SILÊNCIO — sem resposta, sem chamada
 
 Ordem das verificações em allow_incoming() (logo após a deduplicação):
   1. número bloqueado (tabela blocked_numbers, cache em memória de 60 s)
-  2. detector de bot em loop → bloqueia por BLOCK_HOURS (reincidente: permanente)
+  2. detector de bot em loop → bloqueia por BLOCK_HOURS; a partir do
+     LOOP_PERMANENT_AFTER-ésimo bloqueio do mesmo número, permanente
   3. limite por número (RATE_LIMIT_PER_MINUTE / RATE_LIMIT_PER_DAY, janela deslizante)
   4. teto diário global de envios (MAX_OUTBOUND_PER_DAY, dia de America/Sao_Paulo)
 
@@ -16,6 +17,10 @@ chamados pelo whatsapp_service), então um turno já em andamento para no meio.
 Estado em memória (contadores e cache de bloqueio) é proposital: é barato e
 um restart só "perdoa" os contadores por número; bloqueios e o contador
 global de envios ficam no banco.
+
+Alertas ao admin (ADMIN_PHONE, opcional): 1 texto por bloqueio e 1 por dia quando
+o teto é atingido. Não contam para o teto nem são barrados por ele; se a Meta
+recusar (janela de 24h do admin fechada), só fica no log.
 """
 
 from __future__ import annotations
@@ -46,6 +51,34 @@ DAY_SECONDS = 86400
 
 def today_sp() -> date:
     return datetime.now(SP_TZ).date()
+
+
+# ─────────────────────────────────────────────
+# Alertas ao admin
+# ─────────────────────────────────────────────
+
+_alert_tasks: set[asyncio.Task] = set()
+
+
+def _admin_phone() -> str:
+    return "".join(ch for ch in settings.admin_phone if ch.isdigit())
+
+
+async def _alert_admin(text: str) -> None:
+    admin = _admin_phone()
+    if not admin:
+        return
+    from app.services import whatsapp_service  # import tardio: whatsapp_service importa este módulo
+    if await whatsapp_service.send_text(admin, text, billable=False):
+        logger.info("Alerta enviado ao admin %s", admin)
+    else:
+        logger.warning("Alerta ao admin %s não enviado (janela de 24h fechada?): %s", admin, text)
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _alert_tasks.add(task)
+    task.add_done_callback(_alert_tasks.discard)
 
 
 # ─────────────────────────────────────────────
@@ -118,15 +151,23 @@ async def _block(phone: str, reason: str) -> None:
         track.last_text = None
     try:
         async with get_db() as db:
-            block = await UserRepository(db).block_number(phone, reason, settings.block_hours)
+            block = await UserRepository(db).block_number(
+                phone, reason, settings.block_hours, settings.loop_permanent_after,
+            )
         until = block.blocked_until
         _block_cache[phone] = (time.monotonic(), until.timestamp() if until else None)
-        logger.warning(
-            "🚫 Número %s BLOQUEADO (%s) até %s",
-            phone, block.reason, until.isoformat() if until else "PERMANENTE",
-        )
+        until_txt = until.astimezone(SP_TZ).strftime("%d/%m %H:%M") if until else "PERMANENTE"
+        logger.warning("🚫 Número %s BLOQUEADO (%s) até %s", phone, block.reason, until_txt)
+        _spawn(_alert_admin(
+            f"🚫 *Anti-spam:* número {phone} bloqueado até {until_txt}.\n"
+            f"Motivo: {block.reason}.\n"
+            f"Desbloquear: python scripts/unblock.py {phone}"
+        ))
     except Exception as e:
         logger.error("🚫 Número %s bloqueado só em memória (%s); falha ao gravar no banco: %s", phone, reason, e)
+        _spawn(_alert_admin(
+            f"🚫 *Anti-spam:* número {phone} bloqueado só em memória (falha no banco).\nMotivo: {reason}."
+        ))
 
 
 # ─────────────────────────────────────────────
@@ -224,6 +265,25 @@ def _log_cap_once() -> None:
             "🛑 TETO DIÁRIO ATINGIDO: %d/%d envios em %s. O bot não responde nem chama a "
             "OpenAI até a meia-noite (America/Sao_Paulo).",
             _out_count, settings.max_outbound_per_day, _out_day,
+        )
+        _spawn(_cap_alert(_out_day))
+
+
+async def _cap_alert(day: date) -> None:
+    """1 alerta por dia, mesmo com restart: daily_outbound.alert_sent é marcado de forma atômica."""
+    if not _admin_phone():
+        return
+    try:
+        async with get_db() as db:
+            first = await UserRepository(db).claim_cap_alert(day)
+    except Exception as e:
+        logger.error("Não consegui marcar o alerta do teto no banco (enviando assim mesmo): %s", e)
+        first = True
+    if first:
+        await _alert_admin(
+            f"🛑 *Teto diário atingido:* {settings.max_outbound_per_day} envios em "
+            f"{day.strftime('%d/%m/%Y')}. O bot fica em silêncio até a meia-noite.\n"
+            f"Para liberar antes: aumente MAX_OUTBOUND_PER_DAY no .env e recrie o container."
         )
 
 
